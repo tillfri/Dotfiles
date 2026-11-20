@@ -1,5 +1,6 @@
 -- Look at an expression from the running ipynb.nvim kernel:
 --   M.open(): dataframe-like expression in csvlens
+--   M.save(): same dataframe-like expression written to a csv file
 --   M.full(): full, untruncated repr in a scrollable float
 --
 -- Connects as a second Jupyter client (same connection file as the plugin's
@@ -8,6 +9,9 @@
 -- count bump, and no output reaches the notebook. The request runs in a kernel
 -- subshell (ipykernel >= 7), i.e. on its own thread next to a busy cell, so a
 -- finished cell's variables can be inspected while later cells still run.
+--
+-- Lazy dataframes (anything with .limit() and .toPandas(), i.e. PySpark) are
+-- materialized to their first M.spark_rows rows before being shown.
 
 local M = {}
 
@@ -15,6 +19,7 @@ M.python = vim.fn.expand '~/.venvs/monorepo-pytest/bin/python'
 M.viewer = { 'csvlens' }
 M.timeout = 30 -- seconds to wait for the kernel (without subshells it queues behind a running cell)
 M.max_chars = 5000000 -- cap for M.full(), so a huge object doesn't flood nvim
+M.spark_rows = 1000 -- rows fetched from a Spark DataFrame
 
 -- Shared prelude of both fetch scripts. evaluate() returns the literal value of
 -- `code`, or exits with the error. Kernels without subshell support don't answer
@@ -65,25 +70,51 @@ def evaluate(conn, code, timeout):
     return ast.literal_eval(res["data"]["text/plain"])
 ]]
 
--- argv: connection_file, expression, timeout, viewer...
+-- argv: connection_file, expression, timeout, spark_rows, viewer...
 local fetch_and_view = client_src .. [[
 import subprocess
 
-conn, expr, timeout, viewer = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
+conn, expr, timeout, rows, viewer = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), sys.argv[5:]
 
 print(f"Fetching {expr} ...", file=sys.stderr, flush=True)
-csv = evaluate(conn, f"__import__('pandas').DataFrame(({expr})).to_csv()", timeout)
+code = (
+    "(lambda v: __import__('pandas').DataFrame("
+    f"v.limit({rows}).toPandas() if hasattr(v, 'limit') and hasattr(v, 'toPandas') else v"
+    f").to_csv())(({expr}))"
+)
+csv = evaluate(conn, code, timeout)
 sys.exit(subprocess.run(viewer, input=csv.encode()).returncode)
+]]
+
+-- Same fetch as fetch_and_view, but the csv goes to a file instead of the viewer.
+-- argv: connection_file, expression, timeout, spark_rows, out_path
+local fetch_and_save = client_src .. [[
+import os
+
+conn, expr, timeout, rows, out = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+
+code = (
+    "(lambda v: __import__('pandas').DataFrame("
+    f"v.limit({rows}).toPandas() if hasattr(v, 'limit') and hasattr(v, 'toPandas') else v"
+    f").to_csv())(({expr}))"
+)
+csv = evaluate(conn, code, timeout)
+os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+with open(out, "w") as f:
+    f.write(csv)
 ]]
 
 -- Runs inside the kernel (exec'd into a throwaway namespace, so the user's
 -- namespace stays untouched). Lifts pandas/numpy display limits only for the
 -- duration of the render, which also covers DataFrames nested in containers.
 local render_src = [[
-def render(v, max_chars):
+def render(v, max_chars, spark_rows):
     import contextlib, pprint, sys
     t = type(v)
     info = [t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"]
+    if hasattr(v, "limit") and hasattr(v, "toPandas"):
+        v = v.limit(spark_rows).toPandas()
+        info.append(f"first {spark_rows} rows")
     for attr in ("shape", "dtype"):
         a = getattr(v, attr, None)
         if a is not None and not callable(a):
@@ -115,13 +146,13 @@ def render(v, max_chars):
             "truncated": len(body) > max_chars}
 ]]
 
--- argv: connection_file, expression, timeout, max_chars. Prints the render() dict as JSON.
+-- argv: connection_file, expression, timeout, max_chars, spark_rows. Prints the render() dict as JSON.
 local fetch_full = client_src .. [[
 import json
 
-conn, expr, timeout, max_chars, src = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+conn, expr, timeout, max_chars, rows, src = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
 
-code = f"(lambda v, ns={{}}: (exec({src!r}, ns), ns['render'](v, {max_chars}))[1])(({expr}))"
+code = f"(lambda v, ns={{}}: (exec({src!r}, ns), ns['render'](v, {max_chars}, {rows}))[1])(({expr}))"
 json.dump(evaluate(conn, code, timeout), sys.stdout)
 ]]
 
@@ -184,7 +215,7 @@ function M.full()
     return
   end
 
-  local cmd = { M.python, '-c', fetch_full, conn, expr, tostring(M.timeout), tostring(M.max_chars), render_src }
+  local cmd = { M.python, '-c', fetch_full, conn, expr, tostring(M.timeout), tostring(M.max_chars), tostring(M.spark_rows), render_src }
   vim.system(cmd, { text = true }, function(res)
     vim.schedule(function()
       local ok, data = pcall(vim.json.decode, res.stdout or '')
@@ -219,7 +250,7 @@ function M.open()
     return
   end
 
-  local cmd = { M.python, '-c', fetch_and_view, conn, expr, tostring(M.timeout) }
+  local cmd = { M.python, '-c', fetch_and_view, conn, expr, tostring(M.timeout), tostring(M.spark_rows) }
   vim.list_extend(cmd, M.viewer)
 
   local term = Snacks.terminal.open(cmd, {
@@ -243,6 +274,37 @@ function M.open()
       end)
     end,
   })
+end
+
+-- Like M.open(), but asks for a path (cwd/<expr>.csv prefilled) and writes the csv there.
+function M.save()
+  local conn, expr = target()
+  if not conn then
+    return
+  end
+
+  local name = expr:gsub('[^%w_.-]+', '_'):gsub('^_+', ''):gsub('_+$', '')
+  vim.ui.input({ prompt = 'Save CSV as: ', default = vim.fn.getcwd() .. '/' .. name .. '.csv', completion = 'file' }, function(path)
+    if not path or path == '' then
+      return
+    end
+    path = vim.fn.fnamemodify(vim.fn.expand(path), ':p')
+    if vim.uv.fs_stat(path) and vim.fn.confirm(path .. ' exists. Overwrite?', '&Yes\n&No', 2) ~= 1 then
+      return
+    end
+
+    vim.notify('Fetching ' .. expr .. ' ...', vim.log.levels.INFO, { title = 'ipynb save' })
+    local cmd = { M.python, '-c', fetch_and_save, conn, expr, tostring(M.timeout), tostring(M.spark_rows), path }
+    vim.system(cmd, { text = true }, function(res)
+      vim.schedule(function()
+        if res.code ~= 0 then
+          local msg = vim.trim(res.stderr or '')
+          return vim.notify(msg ~= '' and msg or 'Failed to save', vim.log.levels.ERROR, { title = 'ipynb save: ' .. expr })
+        end
+        vim.notify('Saved ' .. path, vim.log.levels.INFO, { title = 'ipynb save' })
+      end)
+    end)
+  end)
 end
 
 return M
