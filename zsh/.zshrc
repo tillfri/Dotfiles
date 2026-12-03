@@ -160,6 +160,24 @@ function yda() {
   yt-dlp --continue -P "/mnt/stuff/Music" -o "%(title)s.%(ext)s" --no-playlist --format=bestaudio -x --audio-format wav "$1"
 }
 
+function lg()
+{
+    export LAZYGIT_NEW_DIR_FILE=~/.lazygit/newdir
+
+    lazygit "$@"
+
+    if [ -f $LAZYGIT_NEW_DIR_FILE ]; then
+	    cd "$(cat $LAZYGIT_NEW_DIR_FILE)"
+	    rm -f $LAZYGIT_NEW_DIR_FILE > /dev/null
+    fi
+}
+
+# run a SQL query against Databricks and page the result with csvlens
+function _db_query() {
+  databricks experimental aitools tools query --output csv "$*" | csvlens
+}
+alias db-query='noglob _db_query'
+
 function project_up() {
   nmcli c up 'sonia4-linux' || return 1
   export PROJECT_ACTIVE=beta
@@ -240,7 +258,6 @@ function ssh() {
   fi
 }
 alias reload='hyprctl reload && source ~/.zshrc'
-alias lg='lazygit'
 alias n='nvim'
 alias cat='bat'
 alias man='batman'
