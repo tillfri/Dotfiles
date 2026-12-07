@@ -1,8 +1,9 @@
 -- todo-topics.lua
 -- Lazy.nvim spec for the todo_topics local plugin.
 -- The implementation lives at lua/todo_topics.lua (already on the runtimepath).
---   <leader>ol  Aufgaben-Float (überall)
---   <leader>om  in einer TODO.md: Aufgabe unter dem Cursor in einen Ordner verschieben
+--   <leader>ol  Kanban-Board, alle Ordner
+--   <leader>of  Kanban-Board, nur der Ordner der aktuellen Datei
+--   <leader>om / os / oi  in einer TODO.md: Aufgabe unter dem Cursor verschieben / Status / wichtig
 --   :TodoOverview [toggle|on|off]  virtuelle Übersicht oben im zentralen TODO.md
 
 return {
@@ -15,6 +16,7 @@ return {
       root = vim.env.TODO_ROOT or '~/todo',
       file = vim.env.TODO_NOTE or '~/todo/TODO.md',
     }
-    vim.keymap.set('n', '<leader>ol', todo.open_tasks, { desc = 'Todo: Aufgaben [l]isten' })
+    vim.keymap.set('n', '<leader>ol', todo.open_tasks, { desc = 'Todo: Board, a[l]le Ordner' })
+    vim.keymap.set('n', '<leader>of', todo.open_local_tasks, { desc = 'Todo: Board, aktueller [f]older' })
   end,
 }

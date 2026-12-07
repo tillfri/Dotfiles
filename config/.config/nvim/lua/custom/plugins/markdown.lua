@@ -79,6 +79,8 @@ return {
       },
       custom = {
         todo = { raw = '[-]', rendered = '󰥔 ', highlight = 'RenderMarkdownTodo', scope_highlight = nil },
+        next = { raw = '[>]', rendered = '󰁔 ', highlight = 'DiagnosticInfo', scope_highlight = nil },
+        waiting = { raw = '[?]', rendered = '󰏤 ', highlight = 'DiagnosticWarn', scope_highlight = nil },
       },
     },
     bullet = {
