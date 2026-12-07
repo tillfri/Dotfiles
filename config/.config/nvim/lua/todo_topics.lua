@@ -1,15 +1,16 @@
 -- todo_topics.lua
--- Turns $TODO_NOTE into a topic index for $TODO_ROOT:
---   # Heading   ↔ $TODO_ROOT/<Heading>/
---   ## Heading  ↔ $TODO_ROOT/<Heading>/<Subheading>/
--- Every "- [ ]" line belongs to the heading it sits under (indented ones are subtasks).
+-- Inbox + one TODO.md per folder:
+--   $TODO_NOTE                      inbox (time tracking, scratchpad, new tasks)
+--   $TODO_ROOT/<Topic>/TODO.md
+--   $TODO_ROOT/<Topic>/<Sub>/TODO.md
+-- Every "- [ ]" line is a task (indented ones are subtasks). Tasks in the inbox are
+-- "not sorted yet" and get moved into a folder's TODO.md.
 --
 -- Features
---   * virtual overview of open tasks above line 1 of the TODO file (extmark, not real text)
---   * :TodoTasks floating window (jump, toggle, filter, open dir / notes.md, create dirs)
---   * buffer-local <leader>oo / <leader>on in the TODO file (dir / notes.md of heading at cursor)
---
--- Heading overrides:  # Some Title <!-- dir: RealDirName -->   or   <!-- dir: none -->
+--   * virtual overview above line 1 of the inbox (extmark, not real text):
+--     inbox tasks in red, below that the number of open tasks per folder
+--   * :TodoTasks floating window (jump, toggle, move, filter, open dir / notes.md)
+--   * buffer-local <leader>om in any of these TODO.md files: move the task at the cursor
 
 local M = {}
 
@@ -23,20 +24,15 @@ M.config = {
 local ns = vim.api.nvim_create_namespace 'todo_topics'
 local ns_float = vim.api.nvim_create_namespace 'todo_topics_float'
 
-local ICON = { open = '󰄱 ', progress = '󰥔 ', done = '󰱒 ', dir = ' ', warn = '⚠ ', topic = '󰉋 ', sub = '󰉖 ' }
+local ICON = { open = '󰄱 ', progress = '󰥔 ', done = '󰱒 ', inbox = '󰚇 ', topic = '󰉋 ', sub = '󰉖 ' }
+
+local MAX_DEPTH = 2 -- <Topic>/<Sub>
+local TODO_NAME = 'TODO.md'
 
 -- ── Helpers ──────────────────────────────────────────────────────────────────
 
 local function trim(s)
   return (s:gsub('^%s+', ''):gsub('%s+$', ''))
-end
-
---- Normalize a heading or directory name for matching.
---- "Asset 100 Design Team" == "Asset100-DesignTeam", umlauts in NFC and NFD (macOS) both → ae/oe/ue.
-function M.normalize(s)
-  s = s:gsub('([aouAOU])\204\136', '%1e') -- NFD: vowel + combining diaeresis
-  s = s:gsub('ä', 'ae'):gsub('ö', 'oe'):gsub('ü', 'ue'):gsub('Ä', 'ae'):gsub('Ö', 'oe'):gsub('Ü', 'ue'):gsub('ß', 'ss')
-  return (s:lower():gsub('[^%w]', ''))
 end
 
 local function norm_path(p)
@@ -50,6 +46,28 @@ end
 local function is_todo_buf(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   return name ~= '' and M.config.file ~= nil and norm_path(name) == norm_path(M.config.file)
+end
+
+--- Is this the TODO.md of a topic or sub folder?
+local function is_topic_buf(buf)
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name == '' then
+    return false
+  end
+  local path, root = norm_path(name), (norm_path(M.config.root):gsub('/+$', ''))
+  if path:sub(1, #root + 1) ~= root .. '/' then
+    return false
+  end
+  local parts = vim.split(path:sub(#root + 2), '/')
+  if #parts < 2 or #parts > MAX_DEPTH + 1 or parts[#parts]:lower() ~= TODO_NAME:lower() then
+    return false
+  end
+  for _, part in ipairs(parts) do
+    if part:sub(1, 1) == '.' then
+      return false
+    end
+  end
+  return true
 end
 
 local function list_dirs(path)
@@ -91,13 +109,10 @@ local function status_of(ch)
   return 'open'
 end
 
---- Parse TODO.md lines.
---- Returns { sections = { {level, title, line, override, parent, tasks}, ... } }.
---- sections[1] is the implicit "Allgemein" section (level 0) for tasks before the first heading.
+--- Parse TODO.md lines. Returns the top-level tasks; subtasks are in task.children.
+--- A heading ends the current task chain.
 function M.parse(lines)
-  local general = { level = 0, title = 'Allgemein', line = 0, tasks = {} }
-  local sections = { general }
-  local cur_top, cur = general, general
+  local tasks = {}
   local stack = {} -- open task chain for subtask nesting
   local in_fence = false
 
@@ -106,21 +121,8 @@ function M.parse(lines)
       in_fence = not in_fence
       stack = {}
     elseif not in_fence then
-      local hashes, rest = line:match '^(#+)%s+(.-)%s*$'
-      if hashes and #hashes <= 2 then
-        local override = rest:match '<!%-%-%s*dir:%s*(.-)%s*%-%->'
-        local title = trim(rest:gsub('<!%-%-.-%-%->', ''))
-        local sec = { level = #hashes, title = title, line = i, override = override, tasks = {} }
-        if #hashes == 1 then
-          cur_top = sec
-        else
-          sec.parent = cur_top.level == 1 and cur_top or nil
-        end
-        table.insert(sections, sec)
-        cur = sec
+      if line:match '^#+%s' then
         stack = {}
-      elseif hashes then
-        stack = {} -- ### and deeper: same section, but ends any task chain
       else
         local ws, mark, text = line:match(TASK_PAT)
         if ws then
@@ -131,16 +133,14 @@ function M.parse(lines)
             text = text,
             due = text:match 'due:(%d%d%d%d%-%d%d%-%d%d)',
             children = {},
-            section = cur,
           }
           while #stack > 0 and stack[#stack].indent >= task.indent do
             table.remove(stack)
           end
           if #stack > 0 then
-            task.parent = stack[#stack]
             table.insert(stack[#stack].children, task)
           else
-            table.insert(cur.tasks, task)
+            table.insert(tasks, task)
           end
           table.insert(stack, task)
         elseif line:match '^%S' then
@@ -149,69 +149,90 @@ function M.parse(lines)
       end
     end
   end
-  return { sections = sections }
+  return tasks
 end
 
--- ── Directory mapping ────────────────────────────────────────────────────────
+-- ── Files ────────────────────────────────────────────────────────────────────
 
---- Adds sec.dir_status ('ok' | 'missing' | 'none') and sec.dir (path, also the suggested one when missing).
---- Returns the list of orphan dirs: { {name, path, level, parent_section} }.
-function M.resolve(parsed)
+local function find_buf(path)
+  local key = norm_path(path)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= '' and vim.api.nvim_buf_is_loaded(buf) and norm_path(name) == key then
+      return buf
+    end
+  end
+end
+
+--- Unsaved buffer content wins; otherwise the file on disk (it may have been changed outside of nvim).
+local function read_lines(path)
+  local buf = find_buf(path)
+  if buf and vim.bo[buf].modified then
+    return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+  if vim.fn.filereadable(path) == 1 then
+    return vim.fn.readfile(path)
+  end
+  return buf and vim.api.nvim_buf_get_lines(buf, 0, -1, false) or {}
+end
+
+--- Loaded and up-to-date buffer for a file that is about to be edited. nil if it cannot be loaded.
+local function open_buf(path)
+  local buf = find_buf(path)
+  if not buf then
+    buf = vim.fn.bufadd(path)
+    if not pcall(vim.fn.bufload, buf) then
+      return nil
+    end
+  elseif not vim.bo[buf].modified and vim.fn.filereadable(path) == 1 then
+    if not vim.deep_equal(vim.fn.readfile(path), vim.api.nvim_buf_get_lines(buf, 0, -1, false)) then
+      vim.api.nvim_buf_call(buf, function()
+        vim.cmd 'silent edit'
+      end)
+    end
+  end
+  vim.bo[buf].buflisted = true
+  return buf
+end
+
+--- Returns true, or false and Vim's error message.
+local function write_buf(buf)
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd 'silent write'
+  end)
+  return ok, not ok and (tostring(err):match 'E%d+:[^\n]*' or tostring(err)) or nil
+end
+
+--- The inbox followed by every folder up to MAX_DEPTH, each with its tasks.
+--- inbox_lines: use these instead of reading the inbox.
+function M.collect(inbox_lines)
   local root = M.config.root
-  local orphans = {}
+  local inbox = { inbox = true, depth = 0, name = 'Eingang', label = 'Eingang', dir = root, path = M.config.file }
+  local sources = { inbox }
 
-  local function match(base, sec)
-    if sec.override then
-      local p = base .. '/' .. sec.override
-      return vim.fn.isdirectory(p) == 1, p
-    end
-    local key = M.normalize(sec.title)
+  local function scan(base, depth, parent)
     for _, name in ipairs(list_dirs(base)) do
-      if M.normalize(name) == key then
-        return true, base .. '/' .. name
+      local dir = base .. '/' .. name
+      local src = {
+        depth = depth,
+        name = name,
+        label = parent and (parent.label .. ' › ' .. name) or name,
+        dir = dir,
+        path = dir .. '/' .. TODO_NAME,
+        parent = parent,
+      }
+      table.insert(sources, src)
+      if depth < MAX_DEPTH then
+        scan(dir, depth + 1, src)
       end
     end
-    return false, base .. '/' .. sec.title:gsub('/', '-')
   end
+  scan(root, 1, nil)
 
-  local claimed = {} -- path → true
-  for _, sec in ipairs(parsed.sections) do
-    if sec.level == 0 then
-      sec.dir_status = 'none'
-    elseif sec.override == 'none' or (sec.parent and sec.parent.dir_status == 'none') then
-      sec.dir_status = 'none'
-    else
-      local base = root
-      if sec.level == 2 and sec.parent then
-        base = sec.parent.dir
-      end
-      local ok, path = match(base, sec)
-      if sec.level == 2 and sec.parent and sec.parent.dir_status ~= 'ok' then
-        ok = false
-      end
-      sec.dir_status = ok and 'ok' or 'missing'
-      sec.dir = path
-      if ok then
-        claimed[norm_path(path)] = true
-      end
-    end
+  for _, src in ipairs(sources) do
+    src.tasks = M.parse(src.inbox and inbox_lines or read_lines(src.path))
   end
-
-  local function collect(base, level, parent_sec)
-    for _, name in ipairs(list_dirs(base)) do
-      local p = base .. '/' .. name
-      if not claimed[norm_path(p)] then
-        table.insert(orphans, { name = name, path = p, level = level, parent = parent_sec })
-      end
-    end
-  end
-  collect(root, 1, nil)
-  for _, sec in ipairs(parsed.sections) do
-    if sec.level == 1 and sec.dir_status == 'ok' then
-      collect(sec.dir, 2, sec)
-    end
-  end
-  return orphans
+  return sources
 end
 
 local function count(tasks)
@@ -227,11 +248,15 @@ local function count(tasks)
   return open, total
 end
 
-local function section_label(sec)
-  if sec.level == 2 and sec.parent then
-    return sec.parent.title .. ' › ' .. sec.title
+local function count_overdue(tasks)
+  local n, t = 0, today()
+  for _, task in ipairs(tasks) do
+    if task.status ~= 'done' and task.due and task.due < t then
+      n = n + 1
+    end
+    n = n + count_overdue(task.children)
   end
-  return sec.title
+  return n
 end
 
 local function due_chunk(task)
@@ -273,37 +298,65 @@ local function visible(task, show_done)
   return false
 end
 
-local function load_state(buf)
-  local parsed = M.parse(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
-  local orphans = M.resolve(parsed)
-  return parsed, orphans
-end
-
 -- ── Virtual overview ─────────────────────────────────────────────────────────
 
 local enabled = {} -- buf → bool
+
+--- virt_lines above line 1 are only visible with topfill > 0.
+local function reveal_overview(buf, wins)
+  for _, win in ipairs(wins or vim.fn.win_findbuf(buf)) do
+    vim.api.nvim_win_call(win, function()
+      vim.fn.line 'w0' -- apply a pending scroll, so topline is current after a jump like gg
+      local view = vim.fn.winsaveview()
+      if view.topline == 1 then
+        view.topfill = vim.b[buf].todo_topics_height or 0
+        vim.fn.winrestview(view)
+      end
+    end)
+  end
+end
+
+--- Windows in which the overview is currently scrolled into view.
+local function showing_overview(buf)
+  return vim.tbl_filter(function(win)
+    local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+    return view.topline == 1 and view.topfill > 0
+  end, vim.fn.win_findbuf(buf))
+end
 
 function M.render_overview(buf)
   if not vim.api.nvim_buf_is_valid(buf) then
     return
   end
+  local shown = showing_overview(buf) -- redrawing the extmark would hide it again
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   vim.b[buf].todo_topics_height = 0
-  if enabled[buf] == false or not M.config.overview or vim.api.nvim_buf_line_count(buf) == 0 then
+  if not is_todo_buf(buf) or enabled[buf] == false or not M.config.overview or vim.api.nvim_buf_line_count(buf) == 0 then
     return
   end
 
-  local parsed = load_state(buf)
+  local sources = M.collect(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  local inbox = sources[1]
   local vl = {}
   local n_open, n_overdue = 0, 0
-  local t = today()
+  for _, src in ipairs(sources) do
+    n_open = n_open + count(src.tasks)
+    n_overdue = n_overdue + count_overdue(src.tasks)
+  end
+
+  local header = { { ' 󰄲 Aufgaben', 'TodoTopicsHeader' }, { ('  ·  %d offen'):format(n_open), 'TodoTopicsDim' } }
+  if n_overdue > 0 then
+    table.insert(header, { ('  ·  %d überfällig'):format(n_overdue), 'TodoTopicsOverdue' })
+  end
+  table.insert(header, { '   (<leader>ol für Details)', 'TodoTopicsDim' })
+  table.insert(vl, header)
 
   local function walk(tasks, depth)
     for _, task in ipairs(tasks) do
       if visible(task, false) then
-        local icon, hl = status_icon(task)
-        local chunks = { { string.rep('  ', depth + 2), 'Normal' }, { icon, hl } }
-        table.insert(chunks, { task_text(task), task.status == 'done' and 'TodoTopicsDone' or 'Normal' })
+        local icon = status_icon(task)
+        local hl = task.status == 'done' and 'TodoTopicsDone' or 'TodoTopicsInbox'
+        local chunks = { { string.rep('  ', depth + 2), 'Normal' }, { icon, hl }, { task_text(task), hl } }
         local d = due_chunk(task)
         if d then
           table.insert(chunks, d)
@@ -314,57 +367,37 @@ function M.render_overview(buf)
     end
   end
 
-  for _, sec in ipairs(parsed.sections) do
-    local open, total = count(sec.tasks)
-    if open > 0 then
-      n_open = n_open + open
-      local head = { { '  ' .. section_label(sec), 'TodoTopicsTopic' }, { ('  [%d/%d]'):format(open, total), 'TodoTopicsDim' } }
-      if sec.dir_status == 'missing' then
-        table.insert(head, { '  ' .. ICON.warn .. 'kein Ordner', 'TodoTopicsWarn' })
-      end
-      table.insert(vl, head)
-      walk(sec.tasks, 0)
-    end
+  local inbox_open = count(inbox.tasks)
+  if inbox_open > 0 then
+    table.insert(vl, { { '  ' .. ICON.inbox .. ('Eingang: %d nicht einsortiert'):format(inbox_open), 'TodoTopicsInbox' } })
+    walk(inbox.tasks, 0)
+  else
+    table.insert(vl, { { '  ' .. ICON.inbox .. 'Eingang leer', 'TodoTopicsDim' } })
   end
 
-  local function overdue(tasks)
-    for _, task in ipairs(tasks) do
-      if task.status ~= 'done' and task.due and task.due < t then
-        n_overdue = n_overdue + 1
+  for _, src in ipairs(sources) do
+    local open = count(src.tasks)
+    if not src.inbox and open > 0 then
+      local chunks = { { '  ' .. ICON.topic .. src.label, 'TodoTopicsTopic' }, { ('  %d offen'):format(open), 'TodoTopicsDim' } }
+      local overdue = count_overdue(src.tasks)
+      if overdue > 0 then
+        table.insert(chunks, { ('  · %d überfällig'):format(overdue), 'TodoTopicsOverdue' })
       end
-      overdue(task.children)
+      table.insert(vl, chunks)
     end
-  end
-  for _, sec in ipairs(parsed.sections) do
-    overdue(sec.tasks)
-  end
-
-  local header = { { ' 󰄲 Aufgaben', 'TodoTopicsHeader' }, { ('  ·  %d offen'):format(n_open), 'TodoTopicsDim' } }
-  if n_overdue > 0 then
-    table.insert(header, { ('  ·  %d überfällig'):format(n_overdue), 'TodoTopicsOverdue' })
-  end
-  table.insert(header, { '   (<leader>ol für Details)', 'TodoTopicsDim' })
-  table.insert(vl, 1, header)
-  if n_open == 0 then
-    table.insert(vl, { { '  Keine offenen Aufgaben', 'TodoTopicsDim' } })
   end
   table.insert(vl, { { string.rep('─', 60), 'TodoTopicsDim' } })
 
   vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_lines = vl, virt_lines_above = true })
   vim.b[buf].todo_topics_height = #vl
+  reveal_overview(buf, shown)
 end
 
---- virt_lines above line 1 are only visible with topfill > 0.
-local function reveal_overview(buf)
-  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-    vim.api.nvim_win_call(win, function()
-      vim.fn.line 'w0' -- apply a pending scroll, so topline is current after a jump like gg
-      local view = vim.fn.winsaveview()
-      if view.topline == 1 then
-        view.topfill = vim.b[buf].todo_topics_height or 0
-        vim.fn.winrestview(view)
-      end
-    end)
+local function render_all()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and is_todo_buf(buf) then
+      M.render_overview(buf)
+    end
   end
 end
 
@@ -387,49 +420,28 @@ end
 
 -- ── Shared actions ───────────────────────────────────────────────────────────
 
-local function todo_buf()
-  local file = M.config.file
-  if vim.fn.filereadable(file) == 0 then
-    vim.notify('todo_topics: ' .. file .. ' existiert nicht', vim.log.levels.ERROR)
-    return nil
-  end
-  local buf = vim.fn.bufadd(file)
-  vim.fn.bufload(buf)
-  return buf
-end
-
---- Write the TODO buffer if no window shows it (otherwise leave it like a normal edit).
+--- Write a changed buffer if no window shows it (otherwise leave it like a normal edit).
 local function autosave(buf)
   if #vim.fn.win_findbuf(buf) == 0 then
-    vim.api.nvim_buf_call(buf, function()
-      vim.cmd 'silent write'
-    end)
+    local ok, err = write_buf(buf)
+    if not ok then
+      vim.notify('todo_topics: Speichern fehlgeschlagen: ' .. err, vim.log.levels.ERROR)
+    end
   end
-  M.render_overview(buf)
+  render_all()
 end
 
-local function set_status(buf, lnum, new)
-  local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1]
-  if not line or not line:match(TASK_PAT) then
-    vim.notify('todo_topics: Zeile ' .. lnum .. ' ist keine Aufgabe mehr', vim.log.levels.WARN)
+local function set_status(path, task, new)
+  local buf = open_buf(path)
+  local line = buf and vim.api.nvim_buf_get_lines(buf, task.line - 1, task.line, false)[1]
+  local _, _, text = (line or ''):match(TASK_PAT)
+  if text ~= task.text then
+    vim.notify('todo_topics: Datei hat sich geändert, bitte erneut versuchen', vim.log.levels.WARN)
     return
   end
   local ws, rest = line:match '^(%s*[-*+] )%[[ xX%-]%](.*)$'
-  vim.api.nvim_buf_set_lines(buf, lnum - 1, lnum, false, { ws .. '[' .. new .. ']' .. rest })
+  vim.api.nvim_buf_set_lines(buf, task.line - 1, task.line, false, { ws .. '[' .. new .. ']' .. rest })
   autosave(buf)
-end
-
---- Most specific existing dirs for a section: sub dir, then topic dir.
-local function dirs_for(sec)
-  local out = {}
-  local s = sec
-  while s do
-    if s.dir_status == 'ok' then
-      table.insert(out, s.dir)
-    end
-    s = s.parent
-  end
-  return out
 end
 
 local function open_dir(dir)
@@ -441,84 +453,209 @@ local function open_dir(dir)
   end
 end
 
-local function open_section_dir(sec)
-  local dirs = dirs_for(sec)
-  if #dirs == 0 then
-    vim.notify(('„%s“ hat keinen Ordner (im Task-Fenster mit a anlegen)'):format(sec.title), vim.log.levels.WARN)
-    return
-  end
-  open_dir(dirs[1])
-end
-
-local function open_section_notes(sec)
-  local dirs = dirs_for(sec)
-  if #dirs == 0 then
-    vim.notify(('„%s“ hat keinen Ordner (im Task-Fenster mit a anlegen)'):format(sec.title), vim.log.levels.WARN)
-    return
-  end
-  for _, d in ipairs(dirs) do
-    if vim.fn.filereadable(d .. '/notes.md') == 1 then
-      vim.cmd.edit(vim.fn.fnameescape(d .. '/notes.md'))
+--- notes.md of the folder, else of its parent folder, else a new one in the folder.
+local function open_notes(src)
+  local s = src
+  while s do
+    if vim.fn.filereadable(s.dir .. '/notes.md') == 1 then
+      vim.cmd.edit(vim.fn.fnameescape(s.dir .. '/notes.md'))
       return
     end
+    s = s.parent
   end
-  vim.cmd.edit(vim.fn.fnameescape(dirs[1] .. '/notes.md')) -- new file, created on :w
+  vim.cmd.edit(vim.fn.fnameescape(src.dir .. '/notes.md')) -- new file, created on :w
 end
 
---- Create the missing dir of a section; add a <!-- dir: --> override if the chosen name would not match.
-local function create_section_dir(buf, sec, done_cb)
-  if sec.dir_status ~= 'missing' then
-    vim.notify(('„%s“: %s'):format(sec.title, sec.dir_status == 'ok' and 'Ordner existiert bereits' or 'ohne Ordner markiert'), vim.log.levels.INFO)
-    return
+-- ── Moving tasks ─────────────────────────────────────────────────────────────
+
+--- Last line of the block of the task at line s: everything indented deeper (subtasks, notes).
+local function block_end(lines, s)
+  local width = indent_width(lines[s]:match '^%s*')
+  local last, in_fence = s, false
+  for i = s + 1, #lines do
+    local ws, rest = lines[i]:match '^(%s*)(.*)$'
+    if not in_fence and rest ~= '' and indent_width(ws) <= width then
+      break
+    end
+    if rest:match '^```' or rest:match '^~~~' then
+      in_fence = not in_fence
+    end
+    if rest ~= '' then
+      last = i
+    end
   end
-  if sec.level == 2 and (not sec.parent or sec.parent.dir_status ~= 'ok') then
-    vim.notify('Zuerst den Ordner des Oberthemas anlegen', vim.log.levels.WARN)
-    return
-  end
-  local base = sec.level == 2 and sec.parent.dir or M.config.root
-  vim.ui.input({ prompt = 'Ordner in ' .. vim.fn.fnamemodify(base, ':~') .. '/: ', default = sec.title:gsub('/', '-') }, function(name)
-    if not name or trim(name) == '' then
-      return
-    end
-    name = trim(name)
-    vim.fn.mkdir(base .. '/' .. name, 'p')
-    if M.normalize(name) ~= M.normalize(sec.title) then
-      local line = vim.api.nvim_buf_get_lines(buf, sec.line - 1, sec.line, false)[1]
-      line = line:gsub('%s*<!%-%-%s*dir:.-%-%->', '')
-      vim.api.nvim_buf_set_lines(buf, sec.line - 1, sec.line, false, { line .. ' <!-- dir: ' .. name .. ' -->' })
-      autosave(buf)
-    end
-    vim.notify('Angelegt: ' .. vim.fn.fnamemodify(base .. '/' .. name, ':~'))
-    if done_cb then
-      done_cb()
-    end
-  end)
+  return last
 end
 
---- Insert a heading for an orphan dir: # at EOF, ## at the end of its parent section.
-local function add_heading(buf, parsed, orphan)
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local at = #lines
-  local text = { '', (orphan.level == 1 and '# ' or '## ') .. orphan.name, '' }
-  if orphan.level == 2 then
-    for _, sec in ipairs(parsed.sections) do
-      if sec.level == 1 and sec.line > orphan.parent.line then
-        at = sec.line - 1
-        break
+local function task_lines(tasks, out)
+  for _, task in ipairs(tasks) do
+    out[task.line] = true
+    task_lines(task.children, out)
+  end
+  return out
+end
+
+--- Innermost task whose block contains lnum: returns first and last line.
+local function block_at(lines, lnum)
+  local starts = task_lines(M.parse(lines), {})
+  for s = lnum, 1, -1 do
+    if starts[s] then
+      local e = block_end(lines, s)
+      if e >= lnum then
+        return s, e
       end
     end
-    while at > 0 and lines[at]:match '^%s*$' do
-      at = at - 1
+  end
+end
+
+--- The block without the indentation of its first line.
+local function dedent(block)
+  local prefix = block[1]:match '^%s*'
+  local width = indent_width(prefix)
+  return vim.tbl_map(function(line)
+    if line:sub(1, #prefix) == prefix then
+      return line:sub(#prefix + 1)
+    end
+    local ws, rest = line:match '^(%s*)(.*)$'
+    return rest == '' and '' or string.rep(' ', math.max(indent_width(ws) - width, 0)) .. rest
+  end, block)
+end
+
+--- Target file content with the block inserted after the last task block, else appended.
+local function with_block(lines, block)
+  if #lines == 0 or (#lines == 1 and lines[1] == '') then
+    return vim.list_extend({}, block)
+  end
+  local at = 0
+  for lnum in pairs(task_lines(M.parse(lines), {})) do
+    at = math.max(at, block_end(lines, lnum))
+  end
+  local out = vim.list_extend({}, lines)
+  local insert = vim.list_extend({}, block)
+  if at == 0 then
+    at = #out
+    if out[at] ~= '' then
+      table.insert(insert, 1, '')
     end
   end
-  vim.api.nvim_buf_set_lines(buf, at, at, false, text)
-  autosave(buf)
-  return at + 2
+  for i, line in ipairs(insert) do
+    table.insert(out, at + i, line)
+  end
+  return out
+end
+
+--- Move lines s..e of the source file into the TODO.md of dir. The target is written first,
+--- so a failure leaves the source untouched.
+local function transfer(source_path, s, block, dir)
+  local e = s + #block - 1
+  local source = open_buf(source_path)
+  if not source or not vim.deep_equal(vim.api.nvim_buf_get_lines(source, s - 1, e, false), block) then
+    vim.notify('todo_topics: Datei hat sich geändert, nichts verschoben', vim.log.levels.WARN)
+    return false
+  end
+
+  local path = dir .. '/' .. TODO_NAME
+  local made = pcall(vim.fn.mkdir, dir, 'p')
+  local target = made and open_buf(path)
+  if not target then
+    vim.notify('todo_topics: ' .. path .. ' kann nicht geöffnet werden, nichts verschoben', vim.log.levels.ERROR)
+    return false
+  end
+  local before, modified = vim.api.nvim_buf_get_lines(target, 0, -1, false), vim.bo[target].modified
+  vim.api.nvim_buf_set_lines(target, 0, -1, false, with_block(before, dedent(block)))
+  local ok, err = write_buf(target)
+  if not ok then
+    vim.api.nvim_buf_set_lines(target, 0, -1, false, before)
+    vim.bo[target].modified = modified
+    vim.notify('todo_topics: nichts verschoben, Schreiben fehlgeschlagen: ' .. err, vim.log.levels.ERROR)
+    return false
+  end
+
+  -- don't leave two blank lines behind
+  local prev = s > 1 and vim.api.nvim_buf_get_lines(source, s - 2, s - 1, false)[1]
+  if (s == 1 or prev == '') and vim.api.nvim_buf_get_lines(source, e, e + 1, false)[1] == '' then
+    e = e + 1
+  end
+  vim.api.nvim_buf_set_lines(source, s - 1, e, false, {})
+  autosave(source)
+  vim.notify('Verschoben nach ' .. vim.fn.fnamemodify(path, ':~'))
+  return true
+end
+
+--- A new folder must be <Topic> or <Topic>/<Sub>, otherwise its TODO.md would not be listed.
+local function valid_folder(name)
+  local parts = vim.split(name, '/')
+  if #parts > MAX_DEPTH then
+    return false
+  end
+  for _, part in ipairs(parts) do
+    if trim(part) == '' or part:sub(1, 1) == '.' then
+      return false
+    end
+  end
+  return true
+end
+
+--- Pick a folder and move the task at lnum (with subtasks and notes) into its TODO.md.
+function M.move_task(path, lnum, done_cb)
+  local buf = open_buf(path)
+  if not buf then
+    return
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local s, e = block_at(lines, lnum)
+  if not s then
+    vim.notify('todo_topics: hier ist keine Aufgabe', vim.log.levels.WARN)
+    return
+  end
+  local block = vim.list_slice(lines, s, e)
+
+  local choices = {}
+  for _, src in ipairs(M.collect()) do
+    if not src.inbox and norm_path(src.path) ~= norm_path(path) then
+      table.insert(choices, src)
+    end
+  end
+  table.insert(choices, { new = true, label = '+ Neuer Ordner…' })
+
+  local function go(dir)
+    if transfer(path, s, block, dir) and done_cb then
+      done_cb()
+    end
+  end
+
+  local _, _, text = block[1]:match(TASK_PAT)
+  vim.ui.select(choices, {
+    prompt = 'Verschieben: ' .. text,
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if not choice.new then
+      go(choice.dir)
+      return
+    end
+    local root = vim.fn.fnamemodify(M.config.root, ':~')
+    vim.ui.input({ prompt = 'Neuer Ordner in ' .. root .. '/ (Thema oder Thema/Unterthema): ' }, function(name)
+      name = name and trim(name):gsub('/+$', '')
+      if not name or name == '' then
+        return
+      end
+      if not valid_folder(name) then
+        vim.notify('todo_topics: ungültiger Ordnername: ' .. name, vim.log.levels.WARN)
+        return
+      end
+      go(M.config.root .. '/' .. name)
+    end)
+  end)
 end
 
 -- ── Floating task window ─────────────────────────────────────────────────────
 
-local float = { win = nil, buf = nil, src = nil, show_done = false, items = {}, prev_win = nil }
+local float = { win = nil, buf = nil, show_done = false, items = {}, prev_win = nil }
 
 local function close_float()
   if float.win and vim.api.nvim_win_is_valid(float.win) then
@@ -535,8 +672,8 @@ local function float_item()
 end
 
 local function build_float()
-  local parsed, orphans = load_state(float.src)
-  local lines, hls, items = {}, {}, {}
+  local sources = M.collect()
+  local lines, hls, items = { '' }, {}, {}
 
   local function add(chunks, item)
     local text, col = '', 0
@@ -552,87 +689,62 @@ local function build_float()
     items[#lines] = item
   end
 
-  local function dir_chunk(sec)
-    if sec.dir_status == 'ok' then
-      return { '  ' .. ICON.dir .. vim.fn.fnamemodify(sec.dir, ':~'), 'TodoTopicsDim' }
-    elseif sec.dir_status == 'missing' then
-      return { '  ' .. ICON.warn .. 'kein Ordner', 'TodoTopicsWarn' }
-    end
-    return { '', nil }
-  end
-
-  local function walk(tasks, depth)
+  local function walk(tasks, depth, src)
     for _, task in ipairs(tasks) do
       if visible(task, float.show_done) then
         local icon, hl = status_icon(task)
-        local chunks = { { string.rep('  ', depth + 2) }, { icon, hl }, { task_text(task), task.status == 'done' and 'TodoTopicsDone' or nil } }
+        local text_hl = nil
+        if task.status == 'done' then
+          text_hl = 'TodoTopicsDone'
+        elseif src.inbox then
+          hl, text_hl = 'TodoTopicsInbox', 'TodoTopicsInbox'
+        end
+        local chunks = { { string.rep('  ', depth + 2) }, { icon, hl }, { task_text(task), text_hl } }
         local d = due_chunk(task)
         if d then
           table.insert(chunks, d)
         end
-        add(chunks, { kind = 'task', task = task, section = task.section })
-        walk(task.children, depth + 1)
+        add(chunks, { kind = 'task', task = task, source = src })
+        walk(task.children, depth + 1, src)
       end
     end
   end
 
-  local n_open = 0
-  for _, sec in ipairs(parsed.sections) do
-    local open, total = count(sec.tasks)
+  local n_open, n_inbox = 0, 0
+  for _, src in ipairs(sources) do
+    local open, total = count(src.tasks)
     n_open = n_open + open
-    local hidden = (sec.dir_status == 'none' and total == 0) -- e.g. "Allgemein" or <!-- dir: none --> without tasks
-    if not hidden then
-      if sec.level == 1 then
-        add({ { '' } }, nil)
-      end
-      local indent = sec.level == 2 and '  ' or ''
-      local icon = sec.level == 2 and ICON.sub or ICON.topic
-      add({
-        { indent .. icon .. sec.title, sec.level == 2 and 'TodoTopicsSub' or 'TodoTopicsTopic' },
-        { total > 0 and ('  [%d/%d]'):format(open, total) or '', 'TodoTopicsDim' },
-        dir_chunk(sec),
-      }, { kind = 'section', section = sec })
-      walk(sec.tasks, sec.level == 2 and 1 or 0)
+    if src.inbox then
+      n_inbox = open
     end
+    if src.depth < 2 then
+      add({ { '' } }, nil)
+    end
+    local indent = src.depth == 2 and '  ' or ''
+    local icon = src.inbox and ICON.inbox or src.depth == 2 and ICON.sub or ICON.topic
+    local hl = src.inbox and 'TodoTopicsInbox' or src.depth == 2 and 'TodoTopicsSub' or 'TodoTopicsTopic'
+    add({
+      { indent .. icon .. src.name, hl },
+      { total > 0 and ('  [%d/%d]'):format(open, total) or '', 'TodoTopicsDim' },
+    }, { kind = 'section', source = src })
+    walk(src.tasks, src.depth == 2 and 1 or 0, src)
   end
 
-  if #orphans > 0 then
-    add({ { '' } }, nil)
-    add({ { ICON.warn .. 'Ordner ohne Heading', 'TodoTopicsWarn' } }, nil)
-    for _, o in ipairs(orphans) do
-      local label = o.level == 2 and (o.parent.title .. ' / ' .. o.name) or o.name
-      add({ { '  ' .. ICON.dir .. label, 'TodoTopicsDim' } }, { kind = 'orphan', orphan = o })
-    end
-  end
-
-  table.insert(lines, 1, '')
-  local header = (' 󰄲 %d offen   ·   erledigte: %s'):format(n_open, float.show_done and 'sichtbar' or 'versteckt')
-  lines[1] = header
-  local shifted_items, shifted_hls = {}, { { 0, 0, #header, 'TodoTopicsHeader' } }
-  for k, v in pairs(items) do
-    shifted_items[k + 1] = v
-  end
-  for _, h in ipairs(hls) do
-    table.insert(shifted_hls, { h[1] + 1, h[2], h[3], h[4] })
-  end
-  return lines, shifted_hls, shifted_items, parsed
+  lines[1] = (' 󰄲 %d offen   ·   %d im Eingang   ·   erledigte: %s'):format(n_open, n_inbox, float.show_done and 'sichtbar' or 'versteckt')
+  table.insert(hls, { 0, 0, #lines[1], 'TodoTopicsHeader' })
+  return lines, hls, items
 end
 
 local function item_key(it)
-  if it.kind == 'task' then
-    return 'task:' .. section_label(it.section) .. ':' .. it.task.text
-  elseif it.kind == 'section' then
-    return 'section:' .. it.section.title
-  end
-  return 'orphan:' .. it.orphan.path
+  return it.kind .. ':' .. it.source.path .. (it.task and (':' .. it.task.text) or '')
 end
 
 local function render_float(keep)
   if not (float.buf and vim.api.nvim_buf_is_valid(float.buf)) then
     return
   end
-  local lines, hls, items, parsed = build_float()
-  float.items, float.parsed = items, parsed
+  local lines, hls, items = build_float()
+  float.items = items
   vim.bo[float.buf].modifiable = true
   vim.api.nvim_buf_set_lines(float.buf, 0, -1, false, lines)
   vim.bo[float.buf].modifiable = false
@@ -688,27 +800,27 @@ local function keep_ref()
   }
 end
 
-local function jump_to(lnum)
-  local src = float.src
+local function leave_float()
   close_float()
-  local wins = vim.fn.win_findbuf(src)
-  local tab_wins = vim.api.nvim_tabpage_list_wins(0)
-  local target
-  for _, w in ipairs(wins) do
-    if vim.tbl_contains(tab_wins, w) then
-      target = w
+  if float.prev_win and vim.api.nvim_win_is_valid(float.prev_win) then
+    vim.api.nvim_set_current_win(float.prev_win)
+  end
+end
+
+local function jump_to(path, lnum)
+  leave_float()
+  local buf = open_buf(path)
+  if not buf then
+    return
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_buf(w) == buf then
+      vim.api.nvim_set_current_win(w)
       break
     end
   end
-  if target then
-    vim.api.nvim_set_current_win(target)
-  else
-    if float.prev_win and vim.api.nvim_win_is_valid(float.prev_win) then
-      vim.api.nvim_set_current_win(float.prev_win)
-    end
-    vim.cmd.buffer(src)
-  end
-  vim.api.nvim_win_set_cursor(0, { math.max(lnum, 1), 0 })
+  vim.cmd.buffer(buf)
+  vim.api.nvim_win_set_cursor(0, { math.min(math.max(lnum, 1), vim.api.nvim_buf_line_count(buf)), 0 })
   vim.cmd 'normal! zvzz'
 end
 
@@ -716,16 +828,8 @@ local actions = {}
 
 function actions.jump()
   local it = float_item()
-  if not it then
-    return
-  end
-  if it.kind == 'task' then
-    jump_to(it.task.line)
-  elseif it.kind == 'section' then
-    jump_to(it.section.line)
-  elseif it.kind == 'orphan' then
-    close_float()
-    open_dir(it.orphan.path)
+  if it then
+    jump_to(it.source.path, it.task and it.task.line or 1)
   end
 end
 
@@ -736,7 +840,7 @@ local function toggle_with(fn)
       return
     end
     local keep = keep_ref()
-    set_status(float.src, it.task.line, fn(it.task.status))
+    set_status(it.source.path, it.task, fn(it.task.status))
     render_float(keep)
   end
 end
@@ -754,70 +858,41 @@ function actions.filter()
   render_float(keep_ref())
 end
 
-function actions.dir()
+function actions.move()
   local it = float_item()
-  if not it then
+  if not it or it.kind ~= 'task' then
     return
   end
-  if it.kind == 'orphan' then
-    close_float()
-    open_dir(it.orphan.path)
-  elseif it.section then
-    if #dirs_for(it.section) > 0 then
-      close_float()
+  local keep = keep_ref()
+  M.move_task(it.source.path, it.task.line, function()
+    if float.win and vim.api.nvim_win_is_valid(float.win) then
+      vim.api.nvim_set_current_win(float.win)
+      render_float(keep)
     end
-    open_section_dir(it.section)
+  end)
+end
+
+function actions.dir()
+  local it = float_item()
+  if it then
+    leave_float()
+    open_dir(it.source.dir)
   end
 end
 
 function actions.notes()
   local it = float_item()
-  if not it then
-    return
-  end
-  local sec = it.section
-  if it.kind == 'orphan' then
-    close_float()
-    vim.cmd.edit(vim.fn.fnameescape(it.orphan.path .. '/notes.md'))
-  elseif sec then
-    if #dirs_for(sec) > 0 then
-      if float.prev_win and vim.api.nvim_win_is_valid(float.prev_win) then
-        close_float()
-        vim.api.nvim_set_current_win(float.prev_win)
-      else
-        close_float()
-      end
-    end
-    open_section_notes(sec)
-  end
-end
-
-function actions.add()
-  local it = float_item()
-  if not it then
-    return
-  end
-  if it.kind == 'orphan' then
-    add_heading(float.src, float.parsed, it.orphan)
-    render_float { kind = 'section', key = 'section:' .. it.orphan.name }
-  elseif it.section then
-    local keep = keep_ref()
-    create_section_dir(float.src, it.section, function()
-      render_float(keep)
-    end)
+  if it then
+    leave_float()
+    open_notes(it.source)
   end
 end
 
 function M.open_tasks()
-  local src = todo_buf()
-  if not src then
-    return
-  end
   if float.win and vim.api.nvim_win_is_valid(float.win) then
     vim.api.nvim_set_current_win(float.win)
     return
   end
-  float.src = src
   float.prev_win = vim.api.nvim_get_current_win()
   float.buf = vim.api.nvim_create_buf(false, true)
   vim.bo[float.buf].bufhidden = 'wipe'
@@ -835,7 +910,7 @@ function M.open_tasks()
     border = 'rounded',
     title = ' TODO ',
     title_pos = 'center',
-    footer = ' <CR> springen  x abhaken  - in Arbeit  d erledigte  o Ordner  n notes  a anlegen  q schließen ',
+    footer = ' <CR> springen  x abhaken  - in Arbeit  m verschieben  d erledigte  o Ordner  n notes  q schließen ',
     footer_pos = 'center',
   })
   vim.wo[float.win].cursorline = true
@@ -852,7 +927,7 @@ function M.open_tasks()
   map('d', actions.filter)
   map('o', actions.dir)
   map('n', actions.notes)
-  map('a', actions.add)
+  map('m', actions.move)
   map('r', function()
     render_float(keep_ref())
   end)
@@ -861,9 +936,8 @@ function M.open_tasks()
 
   vim.api.nvim_create_autocmd('WinLeave', {
     buffer = float.buf,
-    once = true,
     callback = function()
-      -- defer: vim.ui.input (a) briefly leaves the window; only close if focus really moved elsewhere
+      -- defer: the folder picker (m) briefly leaves the window; only close if focus really moved elsewhere
       vim.defer_fn(function()
         if float.win and vim.api.nvim_win_is_valid(float.win) and vim.api.nvim_get_current_win() ~= float.win then
           local cur = vim.api.nvim_get_current_win()
@@ -879,18 +953,6 @@ end
 
 -- ── Buffer integration ───────────────────────────────────────────────────────
 
-local function section_at_cursor(buf)
-  local parsed = load_state(buf)
-  local lnum = vim.api.nvim_win_get_cursor(0)[1]
-  local found = parsed.sections[1]
-  for _, sec in ipairs(parsed.sections) do
-    if sec.line <= lnum then
-      found = sec
-    end
-  end
-  return found
-end
-
 local timers = {}
 
 local function attach(buf)
@@ -899,12 +961,12 @@ local function attach(buf)
   end
   vim.b[buf].todo_topics_attached = true
 
-  vim.keymap.set('n', '<leader>oo', function()
-    open_section_dir(section_at_cursor(buf))
-  end, { buffer = buf, desc = 'Todo: Ordner des Themas öffnen' })
-  vim.keymap.set('n', '<leader>on', function()
-    open_section_notes(section_at_cursor(buf))
-  end, { buffer = buf, desc = 'Todo: notes.md des Themas öffnen' })
+  vim.keymap.set('n', '<leader>om', function()
+    M.move_task(vim.api.nvim_buf_get_name(buf), vim.api.nvim_win_get_cursor(0)[1])
+  end, { buffer = buf, desc = 'Todo: Aufgabe in Ordner [m]oven' })
+  if not is_todo_buf(buf) then
+    return -- the overview only exists in the inbox
+  end
 
   local group = vim.api.nvim_create_augroup('todo_topics_buf_' .. buf, { clear = true })
   -- jumps like gg reset topfill to 0, which hides the overview again
@@ -926,13 +988,6 @@ local function attach(buf)
       timers[buf]:start(300, 0, vim.schedule_wrap(function()
         M.render_overview(buf)
       end))
-    end,
-  })
-  vim.api.nvim_create_autocmd('BufWritePost', {
-    group = group,
-    buffer = buf,
-    callback = function()
-      M.render_overview(buf)
     end,
   })
   vim.api.nvim_create_autocmd('BufWipeout', {
@@ -957,7 +1012,7 @@ local function set_highlights()
     TodoTopicsTopic = 'Function',
     TodoTopicsSub = 'Identifier',
     TodoTopicsDim = 'Comment',
-    TodoTopicsWarn = 'DiagnosticWarn',
+    TodoTopicsInbox = 'DiagnosticError',
     TodoTopicsOverdue = 'DiagnosticError',
     TodoTopicsToday = 'DiagnosticWarn',
     TodoTopicsDue = 'DiagnosticHint',
@@ -978,24 +1033,25 @@ function M.setup(opts)
 
   local group = vim.api.nvim_create_augroup('todo_topics', { clear = true })
   vim.api.nvim_create_autocmd('ColorScheme', { group = group, callback = set_highlights })
-  vim.api.nvim_create_autocmd('BufEnter', {
+  -- the counts in the overview depend on the other TODO.md files
+  vim.api.nvim_create_autocmd({ 'BufWritePost', 'BufReadPost' }, {
     group = group,
     pattern = '*.md',
-    callback = function(args)
-      if is_todo_buf(args.buf) then
-        attach(args.buf)
-        M.render_overview(args.buf)
-      end
-    end,
+    callback = vim.schedule_wrap(render_all),
   })
-  vim.api.nvim_create_autocmd('BufWinEnter', {
+  vim.api.nvim_create_autocmd('FocusGained', { group = group, callback = vim.schedule_wrap(render_all) })
+  vim.api.nvim_create_autocmd({ 'BufEnter', 'BufWinEnter' }, {
     group = group,
     pattern = '*.md',
     callback = function(args)
       if is_todo_buf(args.buf) then
         attach(args.buf)
         M.render_overview(args.buf)
-        reveal_overview(args.buf)
+        if args.event == 'BufWinEnter' then
+          reveal_overview(args.buf)
+        end
+      elseif is_topic_buf(args.buf) then
+        attach(args.buf)
       end
     end,
   })
@@ -1009,7 +1065,7 @@ function M.setup(opts)
 
   -- the file may already be open (lazy-loading after VimEnter)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and is_todo_buf(buf) then
+    if vim.api.nvim_buf_is_loaded(buf) and (is_todo_buf(buf) or is_topic_buf(buf)) then
       attach(buf)
       M.render_overview(buf)
     end

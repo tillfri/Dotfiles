@@ -2,8 +2,8 @@
 -- Lazy.nvim spec for the todo_topics local plugin.
 -- The implementation lives at lua/todo_topics.lua (already on the runtimepath).
 --   <leader>ol  Aufgaben-Float (überall)
---   <leader>oo  / <leader>on  im TODO.md: Ordner / notes.md des Themas unter dem Cursor
---   :TodoOverview [toggle|on|off]  virtuelle Übersicht oben im TODO.md
+--   <leader>om  in einer TODO.md: Aufgabe unter dem Cursor in einen Ordner verschieben
+--   :TodoOverview [toggle|on|off]  virtuelle Übersicht oben im zentralen TODO.md
 
 return {
   dir = vim.fn.stdpath 'config',
