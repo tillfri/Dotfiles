@@ -288,6 +288,7 @@ function M.render_overview(buf)
     return
   end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.b[buf].todo_topics_height = 0
   if enabled[buf] == false or not M.config.overview or vim.api.nvim_buf_line_count(buf) == 0 then
     return
   end
@@ -357,6 +358,7 @@ end
 local function reveal_overview(buf)
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
     vim.api.nvim_win_call(win, function()
+      vim.fn.line 'w0' -- apply a pending scroll, so topline is current after a jump like gg
       local view = vim.fn.winsaveview()
       if view.topline == 1 then
         view.topfill = vim.b[buf].todo_topics_height or 0
@@ -905,6 +907,16 @@ local function attach(buf)
   end, { buffer = buf, desc = 'Todo: notes.md des Themas öffnen' })
 
   local group = vim.api.nvim_create_augroup('todo_topics_buf_' .. buf, { clear = true })
+  -- jumps like gg reset topfill to 0, which hides the overview again
+  vim.api.nvim_create_autocmd('CursorMoved', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      if vim.api.nvim_win_get_cursor(0)[1] == 1 then
+        reveal_overview(buf)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
     group = group,
     buffer = buf,
