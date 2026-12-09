@@ -700,6 +700,32 @@ local function transfer(source_path, s, block, dir)
   return true
 end
 
+--- Append a new top-level task to the TODO.md at path. text may contain "!" / "due:YYYY-MM-DD".
+--- done_cb(title) is called with the parsed title once the task is in.
+function M.add_task(path, text, status_id, done_cb)
+  text = trim(text)
+  if text == '' then
+    return false
+  end
+  pcall(vim.fn.mkdir, vim.fn.fnamemodify(path, ':h'), 'p') -- new folder
+  local buf = open_buf(path)
+  if not buf then
+    vim.notify('todo_topics: ' .. path .. ' kann nicht geöffnet werden', vim.log.levels.ERROR)
+    return false
+  end
+  if status_id == 'waiting' then
+    text = text .. ' seit:' .. today()
+  end
+  local line = ('- [%s] %s'):format(STATUS_BY_ID[status_id or 'backlog'].mark, text)
+  local before = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, with_block(before, { line }))
+  autosave(buf)
+  if done_cb then
+    done_cb(M.title_of(text))
+  end
+  return true
+end
+
 --- A new folder must be <Topic> or <Topic>/<Sub>, otherwise its TODO.md would not be listed.
 local function valid_folder(name)
   local parts = vim.split(name, '/')
@@ -712,6 +738,47 @@ local function valid_folder(name)
     end
   end
   return true
+end
+
+--- Picker over the folders (plus "+ Neuer Ordner…"). cb gets { dir, path, label, inbox? }.
+--- opts.prompt, opts.inbox: also offer the inbox, opts.exclude: TODO.md path to leave out.
+function M.pick_folder(opts, cb)
+  local choices = {}
+  for _, src in ipairs(M.collect()) do
+    local skip = src.inbox and not opts.inbox or (opts.exclude and norm_path(src.path) == norm_path(opts.exclude))
+    if not skip then
+      table.insert(choices, src)
+    end
+  end
+  table.insert(choices, { new = true, label = '+ Neuer Ordner…' })
+
+  vim.ui.select(choices, {
+    prompt = opts.prompt,
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if not choice.new then
+      cb(choice)
+      return
+    end
+    local root = vim.fn.fnamemodify(M.config.root, ':~')
+    vim.ui.input({ prompt = 'Neuer Ordner in ' .. root .. '/ (Thema oder Thema/Unterthema): ' }, function(name)
+      name = name and trim(name):gsub('/+$', '')
+      if not name or name == '' then
+        return
+      end
+      if not valid_folder(name) then
+        vim.notify('todo_topics: ungültiger Ordnername: ' .. name, vim.log.levels.WARN)
+        return
+      end
+      local dir = M.config.root .. '/' .. name
+      cb { dir = dir, path = dir .. '/' .. TODO_NAME, label = (name:gsub('/', ' › ')) }
+    end)
+  end)
 end
 
 --- Pick a folder and move the task at lnum (with subtasks and notes) into its TODO.md.
@@ -728,46 +795,11 @@ function M.move_task(path, lnum, done_cb)
   end
   local block = vim.list_slice(lines, s, e)
 
-  local choices = {}
-  for _, src in ipairs(M.collect()) do
-    if not src.inbox and norm_path(src.path) ~= norm_path(path) then
-      table.insert(choices, src)
-    end
-  end
-  table.insert(choices, { new = true, label = '+ Neuer Ordner…' })
-
-  local function go(dir)
-    if transfer(path, s, block, dir) and done_cb then
+  local _, _, text = block[1]:match(TASK_PAT)
+  M.pick_folder({ prompt = 'Verschieben: ' .. text, exclude = path }, function(src)
+    if transfer(path, s, block, src.dir) and done_cb then
       done_cb()
     end
-  end
-
-  local _, _, text = block[1]:match(TASK_PAT)
-  vim.ui.select(choices, {
-    prompt = 'Verschieben: ' .. text,
-    format_item = function(item)
-      return item.label
-    end,
-  }, function(choice)
-    if not choice then
-      return
-    end
-    if not choice.new then
-      go(choice.dir)
-      return
-    end
-    local root = vim.fn.fnamemodify(M.config.root, ':~')
-    vim.ui.input({ prompt = 'Neuer Ordner in ' .. root .. '/ (Thema oder Thema/Unterthema): ' }, function(name)
-      name = name and trim(name):gsub('/+$', '')
-      if not name or name == '' then
-        return
-      end
-      if not valid_folder(name) then
-        vim.notify('todo_topics: ungültiger Ordnername: ' .. name, vim.log.levels.WARN)
-        return
-      end
-      go(M.config.root .. '/' .. name)
-    end)
   end)
 end
 

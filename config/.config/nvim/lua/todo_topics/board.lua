@@ -8,7 +8,7 @@ local todo = require 'todo_topics'
 local M = {}
 
 local ns = vim.api.nvim_create_namespace 'todo_topics_board'
-local HELP = ' h/l Spalte  H/L Status ←→  x erledigt  w wartet  i wichtig  m verschieben  f nur Ordner  d Erledigte  <CR> Datei  o Ordner  n notes  q zu '
+local HELP = ' h/l Spalte  H/L Status ←→  a neu  x erledigt  w wartet  i wichtig  m verschieben  f nur Ordner  d Erledigte  <CR> Datei  o Ordner  n notes  q zu '
 local TITLE_LINES = 3
 
 local state = { cols = {}, focus = 1, show_done = false, filter = nil, prev_win = nil, help = nil }
@@ -515,6 +515,24 @@ actions.move = on_card(function(card)
   end)
 end)
 
+--- New task: pick the folder (or the inbox) first, then enter the title. The status is the one of
+--- the focused column; tasks in the inbox always show up in the Eingang column.
+function actions.add()
+  local col = state.cols[state.focus]
+  local status = col.id == 'inbox' and 'backlog' or col.id
+
+  todo.pick_folder({ prompt = 'Neue Aufgabe in: ', inbox = true }, function(src)
+    vim.ui.input({ prompt = 'Neue Aufgabe in ' .. src.label .. ': ' }, function(text)
+      if not text or text:match '^%s*$' then
+        return
+      end
+      todo.add_task(src.path, text, status, function(title)
+        refresh(src.path .. ':' .. title)
+      end)
+    end)
+  end)
+end
+
 actions.dir = on_card(function(card)
   leave()
   todo.open_dir(card.source.dir)
@@ -567,6 +585,7 @@ function map_keys(buf)
   map('L', function()
     shift(1)
   end)
+  map('a', actions.add)
   map('x', actions.done)
   map('w', actions.waiting)
   map('i', actions.important)
