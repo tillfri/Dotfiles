@@ -276,6 +276,7 @@ alias ports='ss -ltnpH \
 alias oc='opencode'
 alias sql='lazysql'
 alias cc='claude'
+alias co='codex'
 
 # Compression
 compress() { tar -czf "${1%/}.tar.gz" "${1%/}"; }
