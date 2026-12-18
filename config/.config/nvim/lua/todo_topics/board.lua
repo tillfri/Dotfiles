@@ -1,24 +1,36 @@
 -- Kanban board for todo_topics: one floating window per column.
 -- Columns: Eingang (unsorted), Backlog, Als nächstes, In Arbeit, Wartet, Erledigt (toggle with d).
--- A card is a top-level task. A subtask gets its own card once it is next / in progress /
--- waiting, or when it is still open although its parent is done.
+-- A card is a TODO.md file (a project); its column is derived from its tasks:
+--   any task in progress → In Arbeit, else any task next → Als nächstes, else every open task
+--   waiting → Wartet, else open tasks → Backlog, else Erledigt.
+-- The card is named after its folder (<Topic>/<Sub>). za / zo / zc unfold it: all its tasks,
+-- nested and grouped by the headings of the file.
+-- Tasks in the inbox (Eingang) are not sorted into a file yet, so each of them is a card of its own.
 
 local todo = require 'todo_topics'
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace 'todo_topics_board'
-local HELP = ' h/l Spalte  H/L Status ←→  a neu  x erledigt  w wartet  i wichtig  m verschieben  f nur Ordner  d Erledigte  <CR> Datei  o Ordner  n notes  q zu '
+local HELP = ' h/l Spalte  za auf/zu  zR/zM alle  H/L Status ←→  a neu  x erledigt  w wartet  i wichtig  m verschieben  f Thema  d Erledigte  <CR> Datei  o Ordner  n notes  q zu '
 local TITLE_LINES = 3
+local BAR_CELLS = 6
 
-local state = { cols = {}, focus = 1, show_done = false, filter = nil, prev_win = nil, help = nil }
+local STATUS_BY_ID = {}
+for _, st in ipairs(todo.STATUS) do
+  STATUS_BY_ID[st.id] = st
+end
+
+-- expanded: TODO.md path → true. Kept across renders and across openings of the board.
+local state = { cols = {}, focus = 1, show_done = false, filter = nil, prev_win = nil, help = nil, expanded = {} }
 
 local group = vim.api.nvim_create_augroup('todo_topics_board', { clear = true })
 
 -- ── Cards ────────────────────────────────────────────────────────────────────
 
-local function card_key(card)
-  return card.source.path .. ':' .. card.task.title
+--- Key of a card or of a selectable row (a task in an unfolded card). A project card has no task.
+local function card_key(item)
+  return item.source.path .. ':' .. (item.task and item.task.title or '')
 end
 
 local function subtask_counts(task)
@@ -38,6 +50,48 @@ local function in_filter(src)
   return not src.inbox and (src.dir == state.filter or vim.startswith(src.dir, state.filter .. '/'))
 end
 
+--- One card for a whole TODO.md. The column follows from the tasks, see the header of this file.
+local function project_card(src, order)
+  local counts = { backlog = 0, next = 0, progress = 0, waiting = 0, done = 0 }
+  local today = os.date '%Y-%m-%d'
+  local card = { source = src, project = true, order = order, open = 0, total = 0, overdue = 0, important = false }
+
+  local function walk(tasks)
+    for _, task in ipairs(tasks) do
+      counts[task.status] = counts[task.status] + 1
+      card.total = card.total + 1
+      if task.status ~= 'done' then
+        card.open = card.open + 1
+        card.important = card.important or task.important
+        if task.due then
+          card.due = (not card.due or task.due < card.due) and task.due or card.due
+          card.overdue = card.overdue + (task.due < today and 1 or 0)
+        end
+        if task.status == 'waiting' and task.since then
+          card.since = (not card.since or task.since < card.since) and task.since or card.since
+        end
+      end
+      walk(task.children)
+    end
+  end
+  walk(src.tasks)
+
+  card.counts = counts
+  card.title = src.name
+  if card.open == 0 then
+    card.column = 'done'
+  elseif counts.progress > 0 then
+    card.column = 'progress'
+  elseif counts.next > 0 then
+    card.column = 'next'
+  elseif counts.waiting == card.open then
+    card.column = 'waiting'
+  else
+    card.column = 'backlog'
+  end
+  return card
+end
+
 --- column id → sorted cards
 local function collect_cards()
   local by_column = { inbox = {} }
@@ -46,6 +100,8 @@ local function collect_cards()
   end
   local order = 0
 
+  -- inbox: every task is a card of its own; a subtask too once it is next / in progress /
+  -- waiting, or when it is still open although its parent is done
   local function walk(tasks, src, parent)
     for _, task in ipairs(tasks) do
       local own = not parent
@@ -55,8 +111,16 @@ local function collect_cards()
         or (parent.status == 'done' and task.status ~= 'done')
       if own then
         order = order + 1
-        local column = (src.inbox and task.status ~= 'done') and 'inbox' or task.status
-        table.insert(by_column[column], { source = src, task = task, parent = parent, order = order })
+        local column = task.status ~= 'done' and 'inbox' or 'done'
+        table.insert(by_column[column], {
+          source = src,
+          task = task,
+          parent = parent,
+          order = order,
+          important = task.important,
+          due = task.due,
+          since = task.since,
+        })
       end
       walk(task.children, src, task)
     end
@@ -64,22 +128,27 @@ local function collect_cards()
 
   for _, src in ipairs(todo.collect()) do
     if in_filter(src) then
-      walk(src.tasks, src, nil)
+      if src.inbox then
+        walk(src.tasks, src, nil)
+      elseif #src.tasks > 0 then
+        order = order + 1
+        local card = project_card(src, order)
+        table.insert(by_column[card.column], card)
+      end
     end
   end
 
   -- important first, then due date, then longest waiting, then file order
   for _, cards in pairs(by_column) do
     table.sort(cards, function(a, b)
-      local x, y = a.task, b.task
-      if x.important ~= y.important then
-        return x.important
+      if a.important ~= b.important then
+        return a.important
       end
-      if x.due ~= y.due then
-        return (x.due or '9999') < (y.due or '9999')
+      if a.due ~= b.due then
+        return (a.due or '9999') < (b.due or '9999')
       end
-      if x.since ~= y.since then
-        return (x.since or '9999') < (y.since or '9999')
+      if a.since ~= b.since then
+        return (a.since or '9999') < (b.since or '9999')
       end
       return a.order < b.order
     end)
@@ -129,9 +198,26 @@ local function days_since(date)
   return math.floor((to - from) / 86400 + 0.5)
 end
 
---- Dim lines below the card title, as lists of { text, hl }.
+local function date_chunk(date)
+  local today = os.date '%Y-%m-%d'
+  local hl = date < today and 'TodoTopicsOverdue' or date == today and 'TodoTopicsToday' or 'TodoTopicsDue'
+  return { 'fällig ' .. date:sub(9, 10) .. '.' .. date:sub(6, 7) .. '.', hl }
+end
+
+--- Label of the folder a card comes from, relative to the folder filter. nil when it adds nothing.
+local function folder_label(src, width)
+  if src.inbox or src.dir == state.filter then
+    return nil
+  end
+  if state.filter and src.parent and src.parent.dir == state.filter then
+    return src.name
+  end
+  return vim.fn.strdisplaywidth(src.label) > width and src.name or src.label
+end
+
+--- Dim lines below the title of an inbox card, as lists of { text, hl }.
 local function meta_chunks(card, width)
-  local task, src = card.task, card.source
+  local task = card.task
   local out = {}
   if task.status == 'waiting' then
     local who = task.waiting_on and ('@' .. task.waiting_on) or 'wartet'
@@ -139,14 +225,12 @@ local function meta_chunks(card, width)
     table.insert(out, { { who .. age, 'TodoTopicsWaiting' } })
   end
   local info = {}
-  if not src.inbox and src.dir ~= state.filter then
-    local label = vim.fn.strdisplaywidth(src.label) > width and src.name or src.label
+  local label = folder_label(card.source, width)
+  if label then
     table.insert(info, { label, 'TodoTopicsDim' })
   end
   if task.due then
-    local today = os.date '%Y-%m-%d'
-    local hl = task.due < today and 'TodoTopicsOverdue' or task.due == today and 'TodoTopicsToday' or 'TodoTopicsDue'
-    table.insert(info, { 'fällig ' .. task.due:sub(9, 10) .. '.' .. task.due:sub(6, 7) .. '.', hl })
+    table.insert(info, date_chunk(task.due))
   end
   local done, total = subtask_counts(task)
   if total > 0 then
@@ -161,43 +245,244 @@ local function meta_chunks(card, width)
   return out
 end
 
+--- All open tasks of a file, depth first.
+local function open_tasks(tasks, out)
+  for _, task in ipairs(tasks) do
+    if task.status ~= 'done' then
+      table.insert(out, task)
+    end
+    open_tasks(task.children, out)
+  end
+  return out
+end
+
+--- The tasks worth a glance on a folded card: in progress, overdue, next, important (at most n).
+local function focus_tasks(card, n)
+  local today = os.date '%Y-%m-%d'
+  local open = open_tasks(card.source.tasks, {})
+  local rules = {
+    function(t) return t.status == 'progress' end,
+    function(t) return t.due and t.due < today end,
+    function(t) return t.status == 'next' end,
+    function(t) return t.important end,
+  }
+  local out, seen = {}, {}
+  for _, rule in ipairs(rules) do
+    for _, task in ipairs(open) do
+      if #out < n and not seen[task] and rule(task) then
+        seen[task] = true
+        table.insert(out, task)
+      end
+    end
+  end
+  return out
+end
+
+--- Line of the TODO.md to jump to: the first task in progress, else next, else any open one.
+local function jump_line(item)
+  if item.task then
+    return item.task.line
+  end
+  local open = open_tasks(item.source.tasks, {})
+  for _, id in ipairs { 'progress', 'next' } do
+    for _, task in ipairs(open) do
+      if task.status == id then
+        return task.line
+      end
+    end
+  end
+  return open[1] and open[1].line or 1
+end
+
+--- Dim lines below the title of a project card.
+local function project_chunks(card, width)
+  local out = {}
+  -- the card is named after its folder, so only the topic above it is left to show
+  local src = card.source
+  local label = src.parent and src.dir ~= state.filter and src.parent.dir ~= state.filter and src.parent.label or nil
+  if label then
+    table.insert(out, { { label, 'TodoTopicsDim' } })
+  end
+
+  local info = {}
+  if card.overdue > 0 then
+    table.insert(info, { ('%d überfällig'):format(card.overdue), 'TodoTopicsOverdue' })
+  elseif card.due then
+    table.insert(info, date_chunk(card.due))
+  end
+  local done = card.total - card.open
+  local filled = math.floor(done / card.total * BAR_CELLS + 0.5)
+  table.insert(info, {
+    ('%d/%d %s%s'):format(done, card.total, ('▰'):rep(filled), ('▱'):rep(BAR_CELLS - filled)),
+    'TodoTopicsDim',
+  })
+  table.insert(out, info)
+
+  local waiting = card.counts.waiting
+  if waiting > 0 then
+    local names, oldest, seen = {}, nil, {}
+    for _, task in ipairs(open_tasks(card.source.tasks, {})) do
+      if task.status == 'waiting' then
+        if task.waiting_on and not seen[task.waiting_on] then
+          seen[task.waiting_on] = true
+          table.insert(names, '@' .. task.waiting_on)
+        end
+        oldest = task.since and (not oldest or task.since < oldest) and task.since or oldest
+      end
+    end
+    local text = waiting == 1 and 'wartet' or (waiting .. ' warten')
+    if #names > 0 then
+      text = text .. ' auf ' .. table.concat(names, ', ')
+    end
+    if oldest then
+      text = text .. (' seit %dd'):format(days_since(oldest))
+    end
+    table.insert(out, { { text, 'TodoTopicsWaiting' } })
+  end
+  return out
+end
+
 local function draw_column(col)
   local width = vim.api.nvim_win_get_width(col.win)
   local lines, marks = {}, {}
-  col.ranges = {}
+  col.items, col.ranges = {}, {}
 
-  for i, card in ipairs(col.cards) do
-    local first = #lines + 1
-    local task = card.task
-    local title = (task.important and '! ' or '') .. task.title
-    local hl = col.id == 'inbox' and 'TodoTopicsInbox' or task.status == 'done' and 'TodoTopicsDone' or nil
-    for n, text in ipairs(wrap(title, width - 2, TITLE_LINES)) do
-      table.insert(lines, ' ' .. text)
-      if hl then
-        table.insert(marks, { #lines - 1, 0, #lines[#lines], hl })
-      end
-      if n == 1 and task.important then
-        table.insert(marks, { #lines - 1, 1, 2, 'TodoTopicsImportant' })
-      end
+  --- spans: { from, to, hl } byte offsets in text
+  local function add(text, spans)
+    table.insert(lines, text)
+    for _, span in ipairs(spans or {}) do
+      table.insert(marks, { #lines - 1, span[1], span[2], span[3] })
     end
-    for _, chunks in ipairs(meta_chunks(card, width - 2)) do
-      local line = ' '
+  end
+
+  --- Chunks (lists of { text, hl }) as dim lines, chunks of one line joined by " · ".
+  local function emit_chunks(pad, chunk_lines)
+    local avail = width - vim.fn.strdisplaywidth(pad) - 1
+    for _, chunks in ipairs(chunk_lines) do
+      local line, spans = pad, {}
       for _, chunk in ipairs(chunks) do
-        local piece = wrap(chunk[1], width - 2, 1)[1]
-        if line ~= ' ' and vim.fn.strdisplaywidth(line .. ' · ' .. piece) > width - 1 then
-          table.insert(lines, line)
-          line = ' '
+        local piece = wrap(chunk[1], avail, 1)[1]
+        if line ~= pad and vim.fn.strdisplaywidth(line .. ' · ' .. piece) > width - 1 then
+          add(line, spans)
+          line, spans = pad, {}
         end
-        if line ~= ' ' then
+        if line ~= pad then
           line = line .. ' · '
         end
-        table.insert(marks, { #lines, #line, #line + #piece, chunk[2] })
+        table.insert(spans, { #line, #line + #piece, chunk[2] })
         line = line .. piece
       end
-      table.insert(lines, line)
+      add(line, spans)
     end
-    col.ranges[i] = { first, #lines }
-    table.insert(lines, '')
+  end
+
+  --- Selectable rows own the lines first..last.
+  local function item_range(item, first)
+    item.first, item.last = first, #lines
+    table.insert(col.items, item)
+    col.ranges[#col.items] = { first, #lines }
+  end
+
+  --- Wrapped title with a prefix that is only used on the first line, continuation lines are indented.
+  local function emit_title(prefix, text, hl, max, important)
+    local pad = (' '):rep(vim.fn.strdisplaywidth(prefix))
+    for n, piece in ipairs(wrap(text, width - vim.fn.strdisplaywidth(prefix) - 1, max)) do
+      local head = n == 1 and prefix or pad
+      local spans = {}
+      if hl then
+        table.insert(spans, { 0, #head + #piece, hl })
+      end
+      if n == 1 and important then
+        table.insert(spans, { #head, #head + 1, 'TodoTopicsImportant' })
+      end
+      add(head .. piece, spans)
+    end
+  end
+
+  local function draw_task_card(card)
+    local first = #lines + 1
+    local task = card.task
+    local hl = col.id == 'inbox' and 'TodoTopicsInbox' or task.status == 'done' and 'TodoTopicsDone' or nil
+    emit_title(' ', (task.important and '! ' or '') .. task.title, hl, TITLE_LINES, task.important)
+    emit_chunks(' ', meta_chunks(card, width - 2))
+    item_range({ source = card.source, task = task, parent = card.parent, card = card }, first)
+  end
+
+  --- Tasks of an unfolded card: nested, grouped by the headings of the file.
+  local function draw_tasks(card, tasks, depth, parent, state_)
+    for _, task in ipairs(tasks) do
+      local heading = task.heading
+      local doc_title = heading and (heading:lower():match '^todo%f[%W]' or heading == card.source.name)
+      if depth == 0 and heading and not doc_title and heading ~= state_.heading then
+        state_.heading = heading
+        add('')
+        emit_title(' ── ', heading, 'TodoTopicsTopic', 2)
+      end
+      local st = STATUS_BY_ID[task.status]
+      local done = task.status == 'done'
+      local lead = (' '):rep(1 + 2 * depth)
+      local prefix = lead .. st.icon
+      local first = #lines + 1
+      local pad = (' '):rep(vim.fn.strdisplaywidth(prefix))
+      for n, piece in ipairs(wrap((task.important and '! ' or '') .. task.title, width - #pad - 1, TITLE_LINES)) do
+        local head = n == 1 and prefix or pad
+        local spans = {}
+        if done then
+          table.insert(spans, { 0, #head + #piece, 'TodoTopicsDone' })
+        elseif n == 1 then
+          table.insert(spans, { #lead, #prefix, st.hl })
+        end
+        if n == 1 and task.important then
+          table.insert(spans, { #head, #head + 1, 'TodoTopicsImportant' })
+        end
+        add(head .. piece, spans)
+      end
+      if not done then
+        local info = {}
+        if task.status == 'waiting' then
+          local who = task.waiting_on and ('@' .. task.waiting_on) or 'wartet'
+          table.insert(info, { who .. (task.since and (' seit %dd'):format(days_since(task.since)) or ''), 'TodoTopicsWaiting' })
+        end
+        if task.due then
+          table.insert(info, date_chunk(task.due))
+        end
+        if #info > 0 then
+          emit_chunks(pad, { info })
+        end
+      end
+      item_range({ source = card.source, task = task, parent = parent, card = card }, first)
+      draw_tasks(card, task.children, depth + 1, task, state_)
+    end
+  end
+
+  local function draw_project_card(card)
+    local src = card.source
+    local open = state.expanded[src.path]
+    local first = #lines + 1
+    local hl = col.id == 'done' and 'TodoTopicsDone' or nil
+    emit_title(open and ' ▾ ' or ' ▸ ', (card.important and '! ' or '') .. card.title, hl, TITLE_LINES, card.important)
+    emit_chunks('   ', project_chunks(card, width - 4))
+    if not open then
+      for _, task in ipairs(focus_tasks(card, 2)) do
+        local st = STATUS_BY_ID[task.status]
+        local text = wrap(st.icon .. task.title, width - 5, 1)[1]
+        add('   ' .. text, { { 3, 3 + #st.icon, st.hl } })
+      end
+    end
+    local head = { source = src, card = card, project = true }
+    item_range(head, first)
+    if open then
+      draw_tasks(card, src.tasks, 0, nil, {})
+    end
+  end
+
+  for _, card in ipairs(col.cards) do
+    if card.project then
+      draw_project_card(card)
+    else
+      draw_task_card(card)
+    end
+    add('')
   end
 
   vim.bo[col.buf].modifiable = true
@@ -211,11 +496,11 @@ end
 
 local selection_ns = vim.api.nvim_create_namespace 'todo_topics_board_selection'
 
---- Highlight the selected card of the focused column and scroll it into view.
+--- Highlight the selected row of the focused column and scroll it into view.
 local function draw_selection()
   for i, col in ipairs(state.cols) do
     vim.api.nvim_buf_clear_namespace(col.buf, selection_ns, 0, -1)
-    col.sel = math.max(1, math.min(col.sel, #col.cards))
+    col.sel = math.max(1, math.min(col.sel, #col.items))
     local range = col.ranges[col.sel]
     if range and i == state.focus then
       for row = range[1], range[2] do
@@ -287,12 +572,59 @@ end
 local actions = {}
 local map_keys
 
-local function open_windows(columns)
-  local n = #columns
+--- Size of the columns for the current size of the editor.
+local function geometry(n)
   local total = math.min(vim.o.columns - 2, n * 52)
   local width = math.max(12, math.floor(total / n) - 2)
-  local height = math.max(8, vim.o.lines - 8)
-  local left = math.max(0, math.floor((vim.o.columns - n * (width + 2)) / 2))
+  return {
+    width = width,
+    height = math.max(8, vim.o.lines - 8),
+    left = math.max(0, math.floor((vim.o.columns - n * (width + 2)) / 2)),
+  }
+end
+
+--- Fill the help buffer for the width of the columns; returns the placement of its window.
+local function help_layout(buf, g, n)
+  local width = n * (g.width + 2) - 2
+  local lines = wrap((HELP:gsub('  ', '  ·  ')), width, 3)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  return { relative = 'editor', row = g.height + 3, col = g.left, width = width, height = #lines }
+end
+
+--- The editor was resized (terminal window, tmux/kitty pane): place the columns anew and redraw them,
+--- the cards are wrapped to the width of their column.
+local function relayout()
+  if not is_open() then
+    return
+  end
+  local n = #state.cols
+  local g = geometry(n)
+  for i, col in ipairs(state.cols) do
+    vim.api.nvim_win_set_config(col.win, {
+      relative = 'editor',
+      row = 1,
+      col = g.left + (i - 1) * (g.width + 2),
+      width = g.width,
+      height = g.height,
+    })
+  end
+  vim.api.nvim_win_set_config(state.help, help_layout(vim.api.nvim_win_get_buf(state.help), g, n))
+  for _, col in ipairs(state.cols) do
+    draw_column(col)
+    local range = col.ranges[math.max(1, math.min(col.sel, #col.items))]
+    if range then
+      vim.api.nvim_win_set_cursor(col.win, { range[1], 0 })
+    end
+  end
+  draw_selection()
+end
+
+local function open_windows(columns)
+  local n = #columns
+  local g = geometry(n)
+  local width, height, left = g.width, g.height, g.left
 
   for i, col in ipairs(columns) do
     col.buf = scratch_buf()
@@ -327,22 +659,14 @@ local function open_windows(columns)
   state.cols = columns
 
   local help_buf = scratch_buf()
-  local help_width = n * (width + 2) - 2
-  local help_lines = wrap((HELP:gsub('  ', '  ·  ')), help_width, 3)
-  vim.bo[help_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(help_buf, 0, -1, false, help_lines)
-  vim.bo[help_buf].modifiable = false
-  state.help = vim.api.nvim_open_win(help_buf, false, {
-    relative = 'editor',
-    row = height + 3,
-    col = left,
-    width = help_width,
-    height = #help_lines,
-    style = 'minimal',
-    border = 'rounded',
-    focusable = false,
-  })
+  state.help = vim.api.nvim_open_win(
+    help_buf,
+    false,
+    vim.tbl_extend('force', help_layout(help_buf, g, n), { style = 'minimal', border = 'rounded', focusable = false })
+  )
   vim.wo[state.help].winhighlight = 'Normal:TodoTopicsDim'
+
+  vim.api.nvim_create_autocmd('VimResized', { group = group, callback = relayout })
 
   -- close when focus goes to a normal window; pickers and inputs are floats and keep it open
   vim.api.nvim_create_autocmd('WinEnter', {
@@ -405,19 +729,19 @@ local function render(follow)
     end
   end
   for i, col in ipairs(state.cols) do
-    for c, card in ipairs(col.cards) do
-      if card_key(card) == follow then
+    draw_column(col)
+    for c, item in ipairs(col.items) do
+      if follow and card_key(item) == follow then
         col.sel, target = c, i
       end
     end
-    draw_column(col)
     local count = ' ' .. col.title .. ' (' .. #col.cards .. ') '
     local title_hl = col.id == 'inbox' and 'TodoTopicsInbox' or 'TodoTopicsHeader'
     vim.api.nvim_win_set_config(col.win, { title = { { count, title_hl } }, title_pos = 'center' })
   end
   if not target then -- first column that has something in it
     for i = #state.cols, 1, -1 do
-      if #state.cols[i].cards > 0 then
+      if #state.cols[i].items > 0 then
         target = i
       end
     end
@@ -427,9 +751,10 @@ end
 
 -- ── Actions ──────────────────────────────────────────────────────────────────
 
+--- The selected row: a card, or a task of an unfolded card (item.task; nil on a project card).
 local function selected()
   local col = state.cols[state.focus]
-  return col and col.cards[col.sel]
+  return col and col.items[col.sel]
 end
 
 local function refresh(follow)
@@ -448,6 +773,10 @@ end
 local function shift(step)
   local card = selected()
   if not card then
+    return
+  end
+  if not card.task then
+    vim.notify('todo_topics: Karte mit za aufklappen und eine Aufgabe wählen', vim.log.levels.INFO)
     return
   end
   if card.source.inbox and card.task.status ~= 'done' then
@@ -471,6 +800,17 @@ local function on_card(fn)
   end
 end
 
+--- Like on_card, but for actions on a single task: not available on a folded project card.
+local function on_task(fn)
+  return on_card(function(card)
+    if not card.task then
+      vim.notify('todo_topics: Karte mit za aufklappen und eine Aufgabe wählen', vim.log.levels.INFO)
+      return
+    end
+    fn(card)
+  end)
+end
+
 local function leave()
   M.close()
   if state.prev_win and vim.api.nvim_win_is_valid(state.prev_win) then
@@ -491,46 +831,60 @@ actions.jump = on_card(function(card)
     end
   end
   vim.cmd.buffer(buf)
-  vim.api.nvim_win_set_cursor(0, { math.min(card.task.line, vim.api.nvim_buf_line_count(buf)), 0 })
+  vim.api.nvim_win_set_cursor(0, { math.min(jump_line(card), vim.api.nvim_buf_line_count(buf)), 0 })
   vim.cmd 'normal! zvzz'
 end)
 
-actions.done = on_card(function(card)
+actions.done = on_task(function(card)
   set_status(card, card.task.status == 'done' and 'backlog' or 'done')
 end)
 
-actions.waiting = on_card(function(card)
+actions.waiting = on_task(function(card)
   set_status(card, 'waiting')
 end)
 
-actions.important = on_card(function(card)
+actions.important = on_task(function(card)
   todo.toggle_important(card.source.path, card.task, function()
     refresh(card_key(card))
   end)
 end)
 
-actions.move = on_card(function(card)
+actions.move = on_task(function(card)
   todo.move_task(card.source.path, card.task.line, function()
     refresh()
   end)
 end)
 
---- New task: pick the folder (or the inbox) first, then enter the title. The status is the one of
---- the focused column; tasks in the inbox always show up in the Eingang column.
-function actions.add()
+--- New task. On a project card it goes into that file, otherwise pick the folder (or the inbox)
+--- first (A always picks). The status is the one of the focused column; tasks in the inbox always
+--- show up in the Eingang column.
+function actions.add(pick)
   local col = state.cols[state.focus]
+  local item = selected()
   local status = col.id == 'inbox' and 'backlog' or col.id
 
-  todo.pick_folder({ prompt = 'Neue Aufgabe in: ', inbox = true }, function(src)
+  local function ask(src)
     vim.ui.input({ prompt = 'Neue Aufgabe in ' .. src.label .. ': ' }, function(text)
       if not text or text:match '^%s*$' then
         return
       end
       todo.add_task(src.path, text, status, function(title)
+        if not src.inbox then
+          state.expanded[src.path] = true -- so the new task is visible and selected
+        end
         refresh(src.path .. ':' .. title)
       end)
     end)
-  end)
+  end
+
+  if pick ~= true and item and not item.source.inbox then
+    if status == 'waiting' or status == 'done' then
+      status = 'backlog'
+    end
+    ask(item.source)
+    return
+  end
+  todo.pick_folder({ prompt = 'Neue Aufgabe in: ', inbox = true }, ask)
 end
 
 actions.dir = on_card(function(card)
@@ -543,18 +897,55 @@ actions.notes = on_card(function(card)
   todo.open_notes(card.source)
 end)
 
---- Toggle between all folders and the folder of the selected card.
+--- Toggle between all folders and the topic (<Topic>) of the selected card.
 function actions.filter()
   local card = selected()
   local follow = card and card_key(card)
   if state.filter then
     state.filter = nil
   elseif card and not card.source.inbox then
-    state.filter = card.source.dir
+    local src = card.source -- the whole topic: a single project card would be a pointless filter
+    state.filter = src.parent and src.parent.dir or src.dir
   else
     return
   end
   render(follow)
+end
+
+--- Fold the card of the selected row. mode: 'toggle' | 'open' | 'close'.
+local function fold(mode)
+  return function()
+    local item = selected()
+    if not item or item.source.inbox then
+      return
+    end
+    local path = item.source.path
+    local open = state.expanded[path] or false
+    if mode == 'toggle' then
+      open = not open
+    else
+      open = mode == 'open'
+    end
+    state.expanded[path] = open or nil
+    render(open and card_key(item) or (path .. ':'))
+  end
+end
+
+local function fold_all(open)
+  return function()
+    local item = selected()
+    state.expanded = {}
+    if open then
+      for _, col in ipairs(state.cols) do
+        for _, card in ipairs(col.cards) do
+          if card.project then
+            state.expanded[card.source.path] = true
+          end
+        end
+      end
+    end
+    render(item and (open and card_key(item) or (item.source.path .. ':')))
+  end
 end
 
 function map_keys(buf)
@@ -586,6 +977,14 @@ function map_keys(buf)
     shift(1)
   end)
   map('a', actions.add)
+  map('A', function()
+    actions.add(true)
+  end)
+  map('za', fold 'toggle')
+  map('zo', fold 'open')
+  map('zc', fold 'close')
+  map('zR', fold_all(true))
+  map('zM', fold_all(false))
   map('x', actions.done)
   map('w', actions.waiting)
   map('i', actions.important)

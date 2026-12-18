@@ -149,11 +149,12 @@ function M.title_of(text)
 end
 
 --- Parse TODO.md lines. Returns the top-level tasks; subtasks are in task.children.
---- A heading ends the current task chain.
+--- A heading ends the current task chain. Each task knows the heading it sits under (task.heading).
 function M.parse(lines)
   local tasks = {}
   local stack = {} -- open task chain for subtask nesting
   local in_fence = false
+  local heading
 
   for i, line in ipairs(lines) do
     if line:match '^%s*```' or line:match '^%s*~~~' then
@@ -162,6 +163,7 @@ function M.parse(lines)
     elseif not in_fence then
       if line:match '^#+%s' then
         stack = {}
+        heading = trim((line:gsub('^#+%s+', '')))
       else
         local ws, mark, text = line:match(TASK_PAT)
         if ws then
@@ -170,6 +172,7 @@ function M.parse(lines)
             indent = indent_width(ws),
             status = STATUS_BY_MARK[mark].id,
             text = text,
+            heading = heading,
             title = M.title_of(text),
             important = is_important(text),
             due = text:match('due:(' .. DATE .. ')'),
