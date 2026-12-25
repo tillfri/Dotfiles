@@ -87,4 +87,13 @@ vim.api.nvim_create_autocmd('LspAttach', {
   end,
 })
 
+-- reload thesis files that unison or an agent changed on disk ('autoread' is already on by default)
+vim.api.nvim_create_autocmd({ 'FocusGained', 'BufEnter', 'CursorHold' }, {
+  group = vim.api.nvim_create_augroup('reload_external_changes', { clear = true }),
+  pattern = { '*.tex', '*.bib', '*.md' },
+  callback = function(args)
+    vim.cmd('silent! checktime ' .. args.buf)
+  end,
+})
+
 return M

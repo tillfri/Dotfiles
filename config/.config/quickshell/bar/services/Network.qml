@@ -32,6 +32,8 @@ Singleton {
     property string failed
     // Saved NetworkManager VPNs: [{ name, uuid, state }], state is "", "activating", "activated" or "deactivating".
     property var vpns: []
+    // This VPN shares its account with a container on rpi5, which is stopped while it's up here.
+    readonly property string rpiVpn: "sonia4-linux"
     // Number of open popups that want the network card's data kept fresh.
     property int watchers: 0
 
@@ -115,12 +117,30 @@ Singleton {
             uuid,
             state: active ? "deactivating" : "activating"
         };
-        vpnToggle.command = ["nmcli", "connection", active ? "down" : "up", "uuid", uuid];
+        const action = active ? "down" : "up";
+        if (vpns.find(v => v.uuid === uuid)?.name === rpiVpn)
+            vpnToggle.command = ["sh", "-c", rpiVpnScript, "sh", action, uuid];
+        else
+            vpnToggle.command = ["nmcli", "connection", action, "uuid", uuid];
         vpnToggle.running = true;
         vpns = vpns.map(v => v.uuid === uuid ? Object.assign({}, v, {
                 state: vpnToggle.pending.state
             }) : v);
     }
+
+    // $1: up|down, $2: uuid. The container comes back if connecting fails. An unreachable rpi5
+    // only warns, so the VPN stays usable without it.
+    readonly property string rpiVpnScript: `
+remote() {
+    ssh -o BatchMode=yes -o ConnectTimeout=5 rpi5 "cd openvpn && docker compose $1" ||
+        notify-send -u critical VPN "rpi5: docker compose $1 failed"
+}
+if [ "$1" = up ]; then
+    remote down
+    nmcli connection up uuid "$2" || remote "up -d"
+else
+    nmcli connection down uuid "$2" && remote "up -d"
+fi`
 
     Timer {
         running: true
