@@ -59,7 +59,7 @@ run = 'piper -- doxx --export ansi --color -w $w "$1"'
 
 [[plugin.prepend_previewers]]
 url = "*.xlsx"
-run = 'piper -- xleak "$1"'
+run = '''piper -- uvx xlsx2csv -d tab "$1" | column -t -s "$(printf '\t')" -o ' │ ' '''
 
 [opener]
 sqlite = [
@@ -71,8 +71,8 @@ csvlens = [
 doxx = [
     { run = 'doxx %s', desc = "doxx", block = true }
 ]
-xleak = [
-    { run = 'xleak -i %s', desc = "xleak", block = true }
+tw = [
+    { run = 'tw %s', desc = "tabiew", block = true }
 ]
 excel = [
     { run = 'open -a "Microsoft Excel" %s', desc = "Microsoft Excel", orphan = true }
@@ -86,6 +86,6 @@ prepend_rules = [
 	{url = "*.db", use = "sqlite"},
 	{url = "*.csv", use = ["csvlens", "edit"]},
 	{url = "*.docx", use = "doxx"},
-	{url = "*.xlsx", use = ["xleak", "excel"]},
+	{url = "*.xlsx", use = ["tw", "excel"]},
 	{url = "*.pdf", use = ["tdf", "open"]},
 ]
