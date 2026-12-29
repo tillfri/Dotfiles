@@ -6,6 +6,7 @@
 -- The card is named after its folder (<Topic>/<Sub>). za / zo / zc unfold it: all its tasks,
 -- nested and grouped by the headings of the file.
 -- Tasks in the inbox (Eingang) are not sorted into a file yet, so each of them is a card of its own.
+-- The "# TODOs" section of the inbox file is assigned: one card "TODOs", like a folder.
 
 local todo = require 'todo_topics'
 
@@ -47,7 +48,7 @@ local function in_filter(src)
   if not state.filter then
     return true
   end
-  return not src.inbox and (src.dir == state.filter or vim.startswith(src.dir, state.filter .. '/'))
+  return not src.inbox and not src.assigned and (src.dir == state.filter or vim.startswith(src.dir, state.filter .. '/'))
 end
 
 --- One card for a whole TODO.md. The column follows from the tasks, see the header of this file.
@@ -412,7 +413,7 @@ local function draw_column(col)
   local function draw_tasks(card, tasks, depth, parent, state_)
     for _, task in ipairs(tasks) do
       local heading = task.heading
-      local doc_title = heading and (heading:lower():match '^todo%f[%W]' or heading == card.source.name)
+      local doc_title = heading and (heading:lower():match '^todo%f[%W]' or heading:lower() == card.source.name:lower())
       if depth == 0 and heading and not doc_title and heading ~= state_.heading then
         state_.heading = heading
         add('')
@@ -873,7 +874,7 @@ function actions.add(pick)
           state.expanded[src.path] = true -- so the new task is visible and selected
         end
         refresh(src.path .. ':' .. title)
-      end)
+      end, src.assigned)
     end)
   end
 
@@ -903,7 +904,7 @@ function actions.filter()
   local follow = card and card_key(card)
   if state.filter then
     state.filter = nil
-  elseif card and not card.source.inbox then
+  elseif card and not card.source.inbox and not card.source.assigned then
     local src = card.source -- the whole topic: a single project card would be a pointless filter
     state.filter = src.parent and src.parent.dir or src.dir
   else

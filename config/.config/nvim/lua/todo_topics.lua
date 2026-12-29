@@ -5,6 +5,8 @@
 --   $TODO_ROOT/<Topic>/<Sub>/TODO.md
 -- Every "- [ ]" line is a task (indented ones are subtasks). Tasks in the inbox are
 -- "not sorted yet" and get moved into a folder's TODO.md.
+-- Exception: tasks under the level-1 heading "# TODOs" of the inbox file may stay there.
+-- They count as assigned and behave like a folder of their own ("TODOs").
 --
 -- Status lives in the checkbox:
 --   [ ] backlog   [>] next   [-] in progress   [?] waiting   [x] done
@@ -48,6 +50,7 @@ STATUS_BY_MARK.X = STATUS_BY_ID.done
 
 local MAX_DEPTH = 2 -- <Topic>/<Sub>
 local TODO_NAME = 'TODO.md'
+local ASSIGNED = 'TODOs' -- heading in the inbox file for tasks that are assigned but stay there
 
 -- ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -63,9 +66,12 @@ local function norm_path(p)
   return p
 end
 
+local function is_inbox(path)
+  return path ~= '' and M.config.file ~= nil and norm_path(path) == norm_path(M.config.file)
+end
+
 local function is_todo_buf(buf)
-  local name = vim.api.nvim_buf_get_name(buf)
-  return name ~= '' and M.config.file ~= nil and norm_path(name) == norm_path(M.config.file)
+  return is_inbox(vim.api.nvim_buf_get_name(buf))
 end
 
 --- Is this the TODO.md of a topic or sub folder?
@@ -148,13 +154,39 @@ function M.title_of(text)
   return trim(without_important(trim(text)))
 end
 
+local function is_assigned_heading(title)
+  return title:lower() == ASSIGNED:lower()
+end
+
+--- First and last line of the "# TODOs" section, or nil. It ends before the next level-1 heading.
+local function section_range(lines)
+  local first, in_fence = nil, false
+  for i, line in ipairs(lines) do
+    if line:match '^%s*```' or line:match '^%s*~~~' then
+      in_fence = not in_fence
+    elseif not in_fence and line:match '^#%s' then
+      if first then
+        return first, i - 1
+      end
+      if is_assigned_heading(trim((line:gsub('^#%s+', '')))) then
+        first = i
+      end
+    end
+  end
+  if first then
+    return first, #lines
+  end
+end
+
 --- Parse TODO.md lines. Returns the top-level tasks; subtasks are in task.children.
---- A heading ends the current task chain. Each task knows the heading it sits under (task.heading).
+--- A heading ends the current task chain. Each task knows the heading it sits under (task.heading)
+--- and whether that is inside a "# TODOs" section (task.assigned, only relevant for the inbox).
 function M.parse(lines)
   local tasks = {}
   local stack = {} -- open task chain for subtask nesting
   local in_fence = false
   local heading
+  local assigned = false
 
   for i, line in ipairs(lines) do
     if line:match '^%s*```' or line:match '^%s*~~~' then
@@ -164,6 +196,9 @@ function M.parse(lines)
       if line:match '^#+%s' then
         stack = {}
         heading = trim((line:gsub('^#+%s+', '')))
+        if line:match '^#%s' then
+          assigned = is_assigned_heading(heading)
+        end
       else
         local ws, mark, text = line:match(TASK_PAT)
         if ws then
@@ -173,6 +208,7 @@ function M.parse(lines)
             status = STATUS_BY_MARK[mark].id,
             text = text,
             heading = heading,
+            assigned = assigned,
             title = M.title_of(text),
             important = is_important(text),
             due = text:match('due:(' .. DATE .. ')'),
@@ -249,12 +285,20 @@ local function write_buf(buf)
   return ok, not ok and (tostring(err):match 'E%d+:[^\n]*' or tostring(err)) or nil
 end
 
---- The inbox followed by every folder up to MAX_DEPTH, each with its tasks.
+--- The inbox, its "# TODOs" section and every folder up to MAX_DEPTH, each with its tasks.
 --- inbox_lines: use these instead of reading the inbox.
 function M.collect(inbox_lines)
   local root = M.config.root
   local inbox = { inbox = true, depth = 0, name = 'Eingang', label = 'Eingang', dir = root, path = M.config.file }
-  local sources = { inbox }
+  local assigned = {
+    assigned = true,
+    depth = 0,
+    name = ASSIGNED,
+    label = ASSIGNED,
+    dir = vim.fn.fnamemodify(M.config.file, ':h'),
+    path = M.config.file,
+  }
+  local sources = { inbox, assigned }
 
   local function scan(base, depth, parent)
     for _, name in ipairs(list_dirs(base)) do
@@ -275,8 +319,12 @@ function M.collect(inbox_lines)
   end
   scan(root, 1, nil)
 
+  inbox.tasks, assigned.tasks = {}, {}
+  for _, task in ipairs(M.parse(inbox_lines or read_lines(M.config.file))) do
+    table.insert(task.assigned and assigned.tasks or inbox.tasks, task)
+  end
   for _, src in ipairs(sources) do
-    src.tasks = M.parse(src.inbox and inbox_lines or read_lines(src.path))
+    src.tasks = src.tasks or M.parse(read_lines(src.path))
   end
   return sources
 end
@@ -642,32 +690,92 @@ local function dedent(block)
   end, block)
 end
 
---- Target file content with the block inserted after the last task block, else appended.
-local function with_block(lines, block)
-  if #lines == 0 or (#lines == 1 and lines[1] == '') then
-    return vim.list_extend({}, block)
-  end
-  local at = 0
-  for lnum in pairs(task_lines(M.parse(lines), {})) do
-    at = math.max(at, block_end(lines, lnum))
-  end
+local function insert_at(lines, at, block)
   local out = vim.list_extend({}, lines)
-  local insert = vim.list_extend({}, block)
-  if at == 0 then
-    at = #out
-    if out[at] ~= '' then
-      table.insert(insert, 1, '')
-    end
-  end
-  for i, line in ipairs(insert) do
+  for i, line in ipairs(block) do
     table.insert(out, at + i, line)
   end
   return out
 end
 
---- Move lines s..e of the source file into the TODO.md of dir. The target is written first,
---- so a failure leaves the source untouched.
-local function transfer(source_path, s, block, dir)
+--- Last line of the last task block that starts within lines first..last, else 0.
+local function last_task_end(lines, first, last, skip_first, skip_last)
+  local at = 0
+  for lnum in pairs(task_lines(M.parse(lines), {})) do
+    local skipped = skip_first and lnum >= skip_first and lnum <= skip_last
+    if lnum >= first and lnum <= last and not skipped then
+      at = math.max(at, block_end(lines, lnum))
+    end
+  end
+  return at
+end
+
+--- Target file content with the block inserted after the last task block, else appended.
+--- In the inbox file, assigned chooses between the "# TODOs" section (created at the end if
+--- missing) and the unsorted tasks outside of it.
+local function with_block(lines, block, path, assigned)
+  if #lines == 0 or (#lines == 1 and lines[1] == '') then
+    lines = {}
+  end
+  local first, last
+  if is_inbox(path) then
+    first, last = section_range(lines)
+  end
+
+  if assigned and first then
+    local at = last_task_end(lines, first, last)
+    if at > 0 then
+      return insert_at(lines, at, block)
+    end
+    at = last
+    while at > first and lines[at] == '' do
+      at = at - 1
+    end
+    local insert = vim.list_extend({ '' }, block)
+    if at < #lines and lines[at + 1] ~= '' then
+      table.insert(insert, '')
+    end
+    return insert_at(lines, at, insert)
+  end
+
+  if assigned then
+    local insert = vim.list_extend({ '# ' .. ASSIGNED, '' }, block)
+    if #lines > 0 and lines[#lines] ~= '' then
+      table.insert(insert, 1, '')
+    end
+    return insert_at(lines, #lines, insert)
+  end
+
+  local at = last_task_end(lines, 1, #lines, first, last)
+  if at > 0 then
+    return insert_at(lines, at, block)
+  end
+  if first then -- no unsorted task yet: right above the section
+    local insert = vim.list_extend({}, block)
+    table.insert(insert, '')
+    if first > 1 and lines[first - 1] ~= '' then
+      table.insert(insert, 1, '')
+    end
+    return insert_at(lines, first - 1, insert)
+  end
+  local insert = vim.list_extend({}, block)
+  if #lines > 0 and lines[#lines] ~= '' then
+    table.insert(insert, 1, '')
+  end
+  return insert_at(lines, #lines, insert)
+end
+
+--- Last line to delete when removing lines s..e: don't leave two blank lines behind.
+local function removal_end(lines, s, e)
+  if (s == 1 or lines[s - 1] == '') and lines[e + 1] == '' then
+    return e + 1
+  end
+  return e
+end
+
+--- Move lines s..e of the source file into the target (a source of M.collect or a new folder).
+--- The target is written first, so a failure leaves the source untouched.
+local function transfer(source_path, s, block, dest)
   local e = s + #block - 1
   local source = open_buf(source_path)
   if not source or not vim.deep_equal(vim.api.nvim_buf_get_lines(source, s - 1, e, false), block) then
@@ -675,15 +783,29 @@ local function transfer(source_path, s, block, dir)
     return false
   end
 
-  local path = dir .. '/' .. TODO_NAME
-  local made = pcall(vim.fn.mkdir, dir, 'p')
+  local path = dest.path
+
+  -- from the inbox into its own "# TODOs" section: one change, the line numbers shift
+  if norm_path(path) == norm_path(source_path) then
+    local lines = vim.api.nvim_buf_get_lines(source, 0, -1, false)
+    local last = removal_end(lines, s, e)
+    for _ = s, last do
+      table.remove(lines, s)
+    end
+    vim.api.nvim_buf_set_lines(source, 0, -1, false, with_block(lines, dedent(block), path, dest.assigned))
+    autosave(source)
+    vim.notify('Verschoben nach ' .. dest.label)
+    return true
+  end
+
+  local made = pcall(vim.fn.mkdir, vim.fn.fnamemodify(path, ':h'), 'p')
   local target = made and open_buf(path)
   if not target then
     vim.notify('todo_topics: ' .. path .. ' kann nicht geöffnet werden, nichts verschoben', vim.log.levels.ERROR)
     return false
   end
   local before, modified = vim.api.nvim_buf_get_lines(target, 0, -1, false), vim.bo[target].modified
-  vim.api.nvim_buf_set_lines(target, 0, -1, false, with_block(before, dedent(block)))
+  vim.api.nvim_buf_set_lines(target, 0, -1, false, with_block(before, dedent(block), path, dest.assigned))
   local ok, err = write_buf(target)
   if not ok then
     vim.api.nvim_buf_set_lines(target, 0, -1, false, before)
@@ -692,20 +814,17 @@ local function transfer(source_path, s, block, dir)
     return false
   end
 
-  -- don't leave two blank lines behind
-  local prev = s > 1 and vim.api.nvim_buf_get_lines(source, s - 2, s - 1, false)[1]
-  if (s == 1 or prev == '') and vim.api.nvim_buf_get_lines(source, e, e + 1, false)[1] == '' then
-    e = e + 1
-  end
+  e = removal_end(vim.api.nvim_buf_get_lines(source, 0, -1, false), s, e)
   vim.api.nvim_buf_set_lines(source, s - 1, e, false, {})
   autosave(source)
-  vim.notify('Verschoben nach ' .. vim.fn.fnamemodify(path, ':~'))
+  vim.notify('Verschoben nach ' .. (dest.assigned and dest.label or vim.fn.fnamemodify(path, ':~')))
   return true
 end
 
 --- Append a new top-level task to the TODO.md at path. text may contain "!" / "due:YYYY-MM-DD".
 --- done_cb(title) is called with the parsed title once the task is in.
-function M.add_task(path, text, status_id, done_cb)
+--- assigned: path is the inbox file and the task belongs into its "# TODOs" section.
+function M.add_task(path, text, status_id, done_cb, assigned)
   text = trim(text)
   if text == '' then
     return false
@@ -721,7 +840,7 @@ function M.add_task(path, text, status_id, done_cb)
   end
   local line = ('- [%s] %s'):format(STATUS_BY_ID[status_id or 'backlog'].mark, text)
   local before = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, with_block(before, { line }))
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, with_block(before, { line }, path, assigned))
   autosave(buf)
   if done_cb then
     done_cb(M.title_of(text))
@@ -743,12 +862,19 @@ local function valid_folder(name)
   return true
 end
 
---- Picker over the folders (plus "+ Neuer Ordner…"). cb gets { dir, path, label, inbox? }.
---- opts.prompt, opts.inbox: also offer the inbox, opts.exclude: TODO.md path to leave out.
+--- Picker over "TODOs" and the folders (plus "+ Neuer Ordner…").
+--- cb gets { dir, path, label, inbox?, assigned? }.
+--- opts.prompt, opts.inbox: also offer the inbox, opts.exclude: TODO.md path to leave out,
+--- opts.no_assigned: leave out "TODOs" (it shares its path with the inbox, so exclude ignores it).
 function M.pick_folder(opts, cb)
   local choices = {}
   for _, src in ipairs(M.collect()) do
-    local skip = src.inbox and not opts.inbox or (opts.exclude and norm_path(src.path) == norm_path(opts.exclude))
+    local skip
+    if src.assigned then
+      skip = opts.no_assigned
+    else
+      skip = src.inbox and not opts.inbox or (opts.exclude and norm_path(src.path) == norm_path(opts.exclude))
+    end
     if not skip then
       table.insert(choices, src)
     end
@@ -784,7 +910,7 @@ function M.pick_folder(opts, cb)
   end)
 end
 
---- Pick a folder and move the task at lnum (with subtasks and notes) into its TODO.md.
+--- Pick a target and move the task at lnum (with subtasks and notes) there.
 function M.move_task(path, lnum, done_cb)
   local buf = open_buf(path)
   if not buf then
@@ -799,8 +925,10 @@ function M.move_task(path, lnum, done_cb)
   local block = vim.list_slice(lines, s, e)
 
   local _, _, text = block[1]:match(TASK_PAT)
-  M.pick_folder({ prompt = 'Verschieben: ' .. text, exclude = path }, function(src)
-    if transfer(path, s, block, src.dir) and done_cb then
+  local first, last = section_range(lines)
+  local assigned = is_inbox(path) and first ~= nil and s > first and s <= last
+  M.pick_folder({ prompt = 'Verschieben: ' .. text, exclude = path, no_assigned = assigned }, function(src)
+    if transfer(path, s, block, src) and done_cb then
       done_cb()
     end
   end)
@@ -817,7 +945,7 @@ function M.folder_of(path)
   end
   local found
   for _, src in ipairs(M.collect()) do
-    if not src.inbox and vim.startswith(norm_path(path), (norm_path(src.dir):gsub('/*$', '/'))) then
+    if not src.inbox and not src.assigned and vim.startswith(norm_path(path), (norm_path(src.dir):gsub('/*$', '/'))) then
       if not found or src.depth > found.depth then
         found = src
       end

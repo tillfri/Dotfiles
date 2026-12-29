@@ -4,6 +4,7 @@
 --   <leader>ol  Kanban-Board, alle Ordner
 --   <leader>of  Kanban-Board, nur der Ordner der aktuellen Datei
 --   <leader>om / os / oi  in einer TODO.md: Aufgabe unter dem Cursor verschieben / Status / wichtig
+--   Aufgaben unter "# TODOs" in $TODO_NOTE gelten als zugeordnet und dürfen dort bleiben
 --   :TodoOverview [toggle|on|off]  virtuelle Übersicht oben im zentralen TODO.md
 
 return {
