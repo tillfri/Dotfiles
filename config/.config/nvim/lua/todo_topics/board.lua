@@ -6,7 +6,8 @@
 -- The card is named after its folder (<Topic>/<Sub>). za / zo / zc unfold it: all its tasks,
 -- nested and grouped by the headings of the file.
 -- Tasks in the inbox (Eingang) are not sorted into a file yet, so each of them is a card of its own.
--- The "# TODOs" section of the inbox file is assigned: one card "TODOs", like a folder.
+-- Tasks in the "# TODOs" section of the inbox file are assigned: each is a card of its own too,
+-- in the column of its status.
 
 local todo = require 'todo_topics'
 
@@ -101,8 +102,9 @@ local function collect_cards()
   end
   local order = 0
 
-  -- inbox: every task is a card of its own; a subtask too once it is next / in progress /
-  -- waiting, or when it is still open although its parent is done
+  -- inbox and "# TODOs": every task is a card of its own; a subtask too once it is next /
+  -- in progress / waiting, or when it is still open although its parent is done.
+  -- Open inbox cards are unsorted (Eingang), the others go into the column of their status.
   local function walk(tasks, src, parent)
     for _, task in ipairs(tasks) do
       local own = not parent
@@ -112,7 +114,7 @@ local function collect_cards()
         or (parent.status == 'done' and task.status ~= 'done')
       if own then
         order = order + 1
-        local column = task.status ~= 'done' and 'inbox' or 'done'
+        local column = src.inbox and task.status ~= 'done' and 'inbox' or task.status
         table.insert(by_column[column], {
           source = src,
           task = task,
@@ -129,7 +131,7 @@ local function collect_cards()
 
   for _, src in ipairs(todo.collect()) do
     if in_filter(src) then
-      if src.inbox then
+      if src.inbox or src.assigned then
         walk(src.tasks, src, nil)
       elseif #src.tasks > 0 then
         order = order + 1
@@ -207,7 +209,7 @@ end
 
 --- Label of the folder a card comes from, relative to the folder filter. nil when it adds nothing.
 local function folder_label(src, width)
-  if src.inbox or src.dir == state.filter then
+  if src.inbox or src.assigned or src.dir == state.filter then
     return nil
   end
   if state.filter and src.parent and src.parent.dir == state.filter then
@@ -413,7 +415,7 @@ local function draw_column(col)
   local function draw_tasks(card, tasks, depth, parent, state_)
     for _, task in ipairs(tasks) do
       local heading = task.heading
-      local doc_title = heading and (heading:lower():match '^todo%f[%W]' or heading:lower() == card.source.name:lower())
+      local doc_title = heading and (heading:lower():match '^todo%f[%W]' or heading == card.source.name)
       if depth == 0 and heading and not doc_title and heading ~= state_.heading then
         state_.heading = heading
         add('')
@@ -870,7 +872,7 @@ function actions.add(pick)
         return
       end
       todo.add_task(src.path, text, status, function(title)
-        if not src.inbox then
+        if not src.inbox and not src.assigned then
           state.expanded[src.path] = true -- so the new task is visible and selected
         end
         refresh(src.path .. ':' .. title)
@@ -917,7 +919,7 @@ end
 local function fold(mode)
   return function()
     local item = selected()
-    if not item or item.source.inbox then
+    if not item or item.source.inbox or item.source.assigned then
       return
     end
     local path = item.source.path

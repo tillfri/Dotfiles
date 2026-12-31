@@ -6,7 +6,7 @@
 -- Every "- [ ]" line is a task (indented ones are subtasks). Tasks in the inbox are
 -- "not sorted yet" and get moved into a folder's TODO.md.
 -- Exception: tasks under the level-1 heading "# TODOs" of the inbox file may stay there.
--- They count as assigned and behave like a folder of their own ("TODOs").
+-- They count as assigned: listed as "TODOs" like a folder, on the board each is its own card.
 --
 -- Status lives in the checkbox:
 --   [ ] backlog   [>] next   [-] in progress   [?] waiting   [x] done
