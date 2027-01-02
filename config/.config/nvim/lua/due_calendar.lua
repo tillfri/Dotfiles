@@ -208,7 +208,7 @@ local function render()
     vim.bo[buf].modifiable = false
 
     for _, h in ipairs(hls) do
-      vim.api.nvim_buf_add_highlight(buf, ns, h[4], h[1], h[2], h[3])
+      vim.hl.range(buf, ns, h[4], { h[1], h[2] }, { h[1], h[3] })
     end
   end)
 
